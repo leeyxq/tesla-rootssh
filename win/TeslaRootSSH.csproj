@@ -15,6 +15,7 @@
     <PublishSingleFile>false</PublishSingleFile>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../shared/config_snapshot.py" Link="scripts/config_snapshot.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="catalog.tsv" CopyToOutputDirectory="PreserveNewest" />
     <None Include="scripts\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

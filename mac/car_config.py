@@ -24,6 +24,15 @@ SSH_KEY = os.path.join(ROOT, "ssh", "id_tesla")
 SSH_PORT = "2200"
 
 
+# The desktop bundle includes the same module beside this script.
+_reports = ROOT if os.path.isfile(os.path.join(ROOT, "config_snapshot.py")) else os.path.join(ROOT, "..", "shared")
+sys.path.insert(0, _reports)
+try:
+    import config_snapshot
+finally:
+    sys.path.pop(0)
+
+
 def ensure_backup():
     os.makedirs(BACKUP, exist_ok=True)
 
@@ -52,20 +61,7 @@ def tunnel_up():
 
 
 def load_catalog():
-    items = []
-    if not os.path.exists(CATALOG):
-        return items
-    with open(CATALOG, encoding="utf-8") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if not line:
-                continue
-            p = line.split("\t")
-            while len(p) < 7:
-                p.append("")
-            items.append(dict(key=p[0].strip(), kind=p[1].strip(), module=p[2].strip(),
-                              desc=p[3].strip(), default=p[4].strip()))
-    return items
+    return config_snapshot.read_catalog(CATALOG)
 
 
 def parse_ldvs(text):
@@ -106,7 +102,9 @@ def load_initial():
     p = initial_path()
     if os.path.exists(p):
         try:
-            return json.load(open(p, encoding="utf-8")).get("vals", {})
+            with open(p, encoding="utf-8") as stream:
+                values = json.load(stream).get("vals")
+                return values if isinstance(values, dict) else {}
         except Exception:
             return {}
     return {}
@@ -116,8 +114,8 @@ def save_initial(vals):
     ensure_backup()
     p = initial_path()
     if not os.path.exists(p):
-        json.dump({"ts": datetime.now().isoformat(), "vals": vals},
-                  open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        with open(p, "w", encoding="utf-8") as stream:
+            json.dump({"ts": datetime.now().isoformat(), "vals": vals}, stream, ensure_ascii=False, indent=1)
     return p
 
 
@@ -168,46 +166,17 @@ def write_item(key, value):
     return dict(ok=ok, sdv_rc=sdv_rc, old=old, now=now, raw=o.strip()[:400])
 
 
-def dump():
-    items = load_catalog()
-    up = tunnel_up()
-    live = None
-    err = None
-    if up:
-        live, err = read_live()
-    if live is not None:
+def dump(*, backup=True):
+    catalog = load_catalog()
+    connected = tunnel_up()
+    live, error = read_live() if connected else (None, None)
+    if backup and config_snapshot.has_readings(catalog, live):
         save_initial(live)
-    initial = load_initial()
-    out = []
-    editable = 0
-    changed = 0
-    for it in items:
-        k = it["key"]
-        cur = (live or {}).get(k, it["default"])
-        ini = initial.get(k, None)
-        is_changed = (ini is not None and cur != "" and not _bool_same(cur, ini)
-                      and str(cur).strip() != str(ini).strip())
-        if is_changed:
-            changed += 1
-        editable += 1
-        out.append(dict(key=k, kind=it["kind"], module=it["module"], desc=it["desc"],
-                        default=it["default"], current=cur, initial=ini,
-                        changed=is_changed, editable=True))
-    return dict(tunnel=up, offline=(live is None), error=err,
-                total=len(items), editable=editable, changed=changed, items=out)
+    return config_snapshot.snapshot(catalog, connected, live, load_initial(), error)
 
 
 def export_csv(path):
-    d = dump()
-    ensure_backup()
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        w.writerow(["可改", "原始键名", "当前值", "初读值", "中文说明", "模块", "类别"])
-        for it in d["items"]:
-            w.writerow(["是" if it["editable"] else "否", it["key"], it["current"],
-                        it["initial"] if it["initial"] is not None else "",
-                        it["desc"], it["module"], it["kind"]])
-    return dict(ok=True, path=path, count=len(d["items"]))
+    return config_snapshot.write_csv(path, dump())
 
 
 def probe():
@@ -241,9 +210,7 @@ def main():
     elif a.dump:
         print(json.dumps(dump(), ensure_ascii=False))
     elif a.status:
-        d = dump()
-        print(json.dumps({k: d[k] for k in ("tunnel", "offline", "total", "editable", "changed")},
-                         ensure_ascii=False))
+        print(json.dumps(config_snapshot.summary(dump(backup=False)), ensure_ascii=False))
     elif a.write:
         print(json.dumps(write_item(a.write[0], a.write[1]), ensure_ascii=False))
     elif a.restore:

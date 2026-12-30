@@ -48,6 +48,23 @@ struct CfgDump: Decodable {
     let tunnel: Bool; let offline: Bool
     let total: Int; let editable: Int; let changed: Int
     let items: [CfgItem]
+    let state: String; let received: Int; let missing: Int
+    let checked_at: Date
+
+    func status(at now: Date, lastSuccess: Date?) -> String {
+        let label: String
+        switch state {
+        case "complete": label = "读取完整"
+        case "partial": label = "部分读取"
+        case "offline": label = "离线"
+        case "no_catalog": label = "配置表不可用"
+        default: label = "读取失败"
+        }
+        let last = lastSuccess?.formatted(date: .omitted, time: .standard) ?? "暂无"
+        let stale = received > 0 && now.timeIntervalSince(checked_at) >= 60
+        let message = "\(label)  ·  实读 \(received)/\(total)  ·  未读取 \(missing)  ·  最近成功 \(last)"
+        return stale ? message + "  ·  快照已过期，请重新读取" : message
+    }
 }
 
 struct FileEntry: Decodable, Identifiable {
@@ -77,7 +94,9 @@ final class Backend: ObservableObject {
 
     // 配置页
     @Published var cfg: CfgDump?
+    @Published var lastConfigRead: Date?
     @Published var cfgLoading = false
+    private var configRequest = 0
     @Published var cfgMsg = ""
 
     // 自定义命令
@@ -300,20 +319,24 @@ extension Backend {
 
     // MARK: 车机配置开关
     func loadConfig() async {
-        cfgLoading = true; cfgMsg = "正在读取内置配置表 / 车机当前值…"
+        configRequest += 1
+        let request = configRequest
+        cfgLoading = true
+        cfgMsg = "正在读取配置…"
         let (rc, o) = await pyScript("car_config.py", ["--dump"])
+        guard request == configRequest else { return }
         cfgLoading = false
-        guard rc == 0, let d = o.data(using: .utf8),
-              let dump = try? JSONDecoder().decode(CfgDump.self, from: d) else {
-            cfgMsg = "读取失败"; return
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard rc == 0, let data = o.data(using: .utf8),
+              let dump = try? decoder.decode(CfgDump.self, from: data) else {
+            cfg = nil
+            cfgMsg = "读取失败，请重新读取"
+            return
         }
         cfg = dump
-        cfgMsg = dump.offline ? "离线：内置配置表已载入（写入需隧道连通）" : "已从车机读取当前值"
-        if dump.offline {
-            cfgMsg = "离线：内置配置表已载入，隧道连通后自动读取车机当前值"
-        } else {
-            cfgMsg = "已读取车机当前值（共 \(dump.total) 项，可改 \(dump.editable)）"
-        }
+        if dump.received > 0 { lastConfigRead = dump.checked_at }
+        cfgMsg = ""
     }
 
     func writeConfig(_ key: String, _ value: String) async {
@@ -841,7 +864,7 @@ struct ConfigView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("车机配置开关").font(.largeTitle).bold()
-            Text("SSH 通道连通后自动读取车机全量配置表并生成可改开关。")
+            Text("状态仅反映最近一次读取。未读取的配置请参考单独列出的默认值。")
                 .font(.subheadline).foregroundStyle(.secondary)
 
             // 工具条
@@ -861,8 +884,12 @@ struct ConfigView: View {
 
             // 状态行
             HStack {
-                Text(backend.cfgMsg.isEmpty ? "离线：内置配置表已载入，SSH 通道连通后自动读取车机当前值" : backend.cfgMsg)
-                    .font(.caption).foregroundStyle(.secondary)
+                if let report = backend.cfg {
+                    TimelineView(.periodic(from: .now, by: 5)) { moment in
+                        Text(report.status(at: moment.date, lastSuccess: backend.lastConfigRead))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
                 if let c = backend.cfg {
                     Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)")
@@ -876,6 +903,7 @@ struct ConfigView: View {
                 TableColumn("可改") { it in Text(it.editable ? "是" : "否").foregroundStyle(it.editable ? .primary : .secondary) }.width(44)
                 TableColumn("原始键名") { it in Text(it.key).font(.system(.caption, design: .monospaced)) }.width(min: 240, ideal: 300)
                 TableColumn("当前值") { it in Text(valText(it.current)).foregroundStyle(valColor(it.current)) }.width(80)
+                TableColumn("默认值") { it in Text(valText(it.def)).foregroundStyle(.secondary) }.width(80)
                 TableColumn("中文说明") { it in Text(it.desc) }
                 TableColumn("模块") { it in Text(it.module).foregroundStyle(.secondary) }.width(90)
             }
@@ -926,7 +954,7 @@ struct ConfigView: View {
             if backend.cfg == nil { Task { await backend.loadConfig() } }
             timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
                 Task { @MainActor in
-                    if liveMonitor, backend.tunnelUp { await backend.loadConfig() }
+                    if liveMonitor, backend.tunnelUp, !backend.cfgLoading { await backend.loadConfig() }
                 }
             }
         }
@@ -951,6 +979,7 @@ struct ConfigView: View {
     }
 
     private func valText(_ v: String) -> String {
+        if v.isEmpty { return "未读取" }
         let l = v.lowercased()
         if l == "true" || l == "1" { return "开 (true)" }
         if l == "false" || l == "0" { return "关 (false)" }
@@ -1160,7 +1189,7 @@ struct AIView: View {
                                         Text(it.desc).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text(it.current).font(.caption).foregroundStyle(.secondary)
+                                    Text(it.current.isEmpty ? "未读取" : it.current).font(.caption).foregroundStyle(.secondary)
                                 }.padding(4)
                             }
                         }
