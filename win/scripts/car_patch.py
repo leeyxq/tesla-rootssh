@@ -56,6 +56,15 @@ def emit(o):
     print(json.dumps(o, ensure_ascii=False))
 
 
+def _note_group(gid, on):
+    """记录已启用的组，供车机重启后 restore.py 一键重放（失败不挡主流程）。"""
+    try:
+        import trs_state
+        trs_state.group(gid, on)
+    except Exception:
+        pass
+
+
 def tunnel_up():
     return mcu_mod.tunnel_up()
 
@@ -67,6 +76,153 @@ def ssh_ok(cmd, timeout=90):
 def _hexdd(copy_path, off, hexs):
     esc = "".join("\\x" + hexs[i:i + 2] for i in range(0, len(hexs), 2))
     return "printf '%s' | dd of=%s bs=1 seek=%d conv=notrunc 2>/dev/null" % (esc, copy_path, off)
+
+
+# ---------------------------------------------------------------- 换构建的符号重定位
+
+LAYOUT = "/var/car-menu/layout.json"   # 车机上缓存：{gid: {"sz": {...}, "n": int, "map": {key: {"off","old"}}}}
+_LAYOUT = None                         # 本进程缓存
+
+
+def _load_layout():
+    ok, o, _ = ssh_ok("cat %s 2>/dev/null" % LAYOUT, timeout=30)
+    s = (o or "").strip()
+    if not ok or not s:
+        return {}
+    try:
+        v = json.loads(s)
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        return {}
+
+
+def _layout():
+    global _LAYOUT
+    if _LAYOUT is None:
+        _LAYOUT = _load_layout()
+    return _LAYOUT
+
+
+def _save_layout(lay):
+    global _LAYOUT
+    ok, o, e = ssh_ok("mkdir -p %s && printf '%%s' %s > %s && echo ok"
+                      % (os.path.dirname(LAYOUT), _q(json.dumps(lay, ensure_ascii=False)), LAYOUT),
+                      timeout=30)
+    _LAYOUT = lay if ok else None
+    return ok
+
+
+def _pkey(p):
+    return "%s|%d|%s" % (p["var"], p["off"], p["old"].lower())
+
+
+def _eff_patches(gid):
+    """本组实际生效的补丁表：内置 tesla_groups + layout.json 里记的符号重定位结果。
+
+    换构建（如 2026.26.200.11 fsd-cn）时，tesla_groups 的硬编码偏移/原字节对不上；
+    带 `sym`（mangled 导出符号名）的条目按 .dynsym 重新定位过，这里用重定位后的偏移。
+    """
+    g = BY_ID[gid]
+    m = ((_layout().get(gid) or {}).get("map") or {})
+    out = []
+    for p in g["patches"]:
+        e = dict(p)
+        hit = m.get(_pkey(p))
+        if hit:
+            e["off"] = int(hit["off"])
+            e["old"] = hit["old"]
+            e["reloc"] = True
+        out.append(e)
+    return out
+
+
+def _file_sizes(vars_):
+    cmd = "; ".join("printf '%%s %%s\\n' %s \"$(stat -c %%s %s 2>/dev/null)\"" % (v, FILES[v]["copy"])
+                    for v in vars_)
+    ok, o, _ = ssh_ok(cmd, timeout=30)
+    out = {}
+    for line in (o or "").splitlines():
+        part = line.split()
+        if len(part) == 2:
+            out[part[0]] = part[1]
+    return out
+
+
+def _ensure_layout(gid, vars_, force=False):
+    """内置偏移对不上时，按 `.dynsym` 重定位带 sym 的条目并把结果缓存到 layout.json。
+
+    返回 (relocated_count, notes)。不动文件内容（只定位），真正的核对在 _probe 之后。
+    force=True：忽略 layout.json 里的旧缓存重算（缓存过期，如固件又换回去了）。
+    """
+    g = BY_ID[gid]
+    all_lay = dict(_layout())
+    cur = all_lay.get(gid) or {}
+    sizes = _file_sizes(vars_)
+    if cur and cur.get("sz") == sizes and not force:
+        return int(cur.get("n") or 0), []
+    m = {}
+    notes = []
+    layc = {}
+    for p in g["patches"]:
+        sym = p.get("sym")
+        if not sym:
+            continue
+        var = p["var"]
+        copy = FILES[var]["copy"]
+        if var not in layc:
+            layc[var] = mcu_mod._elf_layout(copy)
+        lay = layc[var]
+        if lay is None:
+            continue
+        r, err = mcu_mod._sym_off(copy, lay, sym)
+        if r is None:
+            notes.append("%s: %s" % (sym, err))
+            continue
+        if r["off"] == p["off"]:
+            continue
+        old = (r["old"] or "")[:len(p["old"])]
+        # 只接受入口字节长度一致（_probe 只读 len(new) 字节做比对，old 太长会永不匹配）
+        if len(old) != len(p["old"]):
+            notes.append("%s: 入口字节不够长" % sym)
+            continue
+        m[_pkey(p)] = {"off": r["off"], "old": old}
+    all_lay[gid] = {"sz": sizes, "n": len(m), "map": m}
+    _save_layout(all_lay)
+    return len(m), notes
+
+
+def _reloc_if_unknown(ids, d):
+    """内置偏移对不上（换构建）且 layout 缓存丢失时，按 .dynsym 补算重定位。
+
+    layout.json 在车机 /var/car-menu（临时文件系统，重启会丢）。丢了以后
+    `_eff_patches` 只剩内置偏移 → status 全显示 unknown、revert 认不出已打过的
+    字节。所以看到 unknown 就对带 sym 的组强制重算（.dynsym 有进程内缓存，很快），
+    然后重探一次。返回 (d, notes)。
+    """
+    lay = _layout()
+    todo = []
+    for gid in ids:
+        if KINDS[gid] != "lib":
+            continue
+        g = BY_ID[gid]
+        if not any(p.get("sym") for p in g["patches"]):
+            continue
+        if _classify(g, d) != "unknown":
+            continue
+        cur = lay.get(gid) or {}
+        # 只有「缓存缺失」或「缓存的文件尺寸和现在对不上（换了构建）」才重算；
+        # 缓存有效时 unknown 说明真的是别的构建/被改过，别每次 status 都重算拖时间
+        if not cur or (cur.get("sz") and d.get("sz") and cur["sz"] != d["sz"]):
+            todo.append(gid)
+    if not todo:
+        return d, []
+    notes = []
+    for gid in todo:
+        vars_ = sorted({p["var"] for p in BY_ID[gid]["patches"]})
+        n, nt = _ensure_layout(gid, vars_, force=True)
+        notes.append("%s: 重定位 %d 处%s" % (gid, n, ("；" + "；".join(nt[:2])) if nt else ""))
+    d2, _ = _probe(ids)
+    return (d2 if d2 is not None else d), notes
 
 
 # ---------------------------------------------------------------- 探测（一次 ssh 拿全）
@@ -87,7 +243,7 @@ def _probe(ids):
     if lib_ids:
         lines.append("printf 'XP %%s\\n' \"$(cat %s 2>/dev/null || echo NA)\"" % XPIN)
     for gid in lib_ids:
-        for i, p in enumerate(BY_ID[gid]["patches"]):
+        for i, p in enumerate(_eff_patches(gid)):
             n = len(p["new"]) // 2
             lines.append("printf 'BT %%s %%s %%s\\n' %s %d \"$(od -An -tx1 -j %d -N %d %s "
                          "2>/dev/null | tr -d ' \\n')\""
@@ -135,7 +291,7 @@ def _probe(ids):
 def _classify(g, d):
     """off / on / staged / partial / unknown"""
     news = olds = unk = 0
-    for i, p in enumerate(g["patches"]):
+    for i, p in enumerate(_eff_patches(g["id"])):
         cur = (d["bt"].get("%s_%d" % (g["id"], i)) or "").lower()
         if cur == p["new"].lower():
             news += 1
@@ -161,7 +317,8 @@ def _state_lib(gid, d):
     if st == "on" and not mounted:
         st = "staged"
     return {"state": st, "patches": len(g["patches"]), "vars": vars_,
-            "mounted": mounted, "xpin_off": d.get("xpin") == "0"}
+            "mounted": mounted,
+            "xpin_off": d.get("xpin") in ("0", "NA")}  # NA = 无 xpin 模块，等同已关
 
 
 def _state_noelon(d):
@@ -187,14 +344,24 @@ def status(ids):
     d, err = _probe(ids)
     if d is None:
         return {"ok": False, "msg": "读取车机状态失败：%s" % err}
+    d, rnotes = _reloc_if_unknown(ids, d)   # layout 缓存丢了（换构建）→ 补算
     lib_ids = [i for i in ids if KINDS[i] == "lib"]
     miss = []
     for var in sorted({p["var"] for i in lib_ids for p in BY_ID[i]["patches"]}):
         if d["og"].get(var) in (None, "", "0"):
             miss.append("找不到 %s" % FILES[var]["path"])
-    out = {"ok": True, "xpin_off": d.get("xpin") == "0", "missing": miss, "groups": {}}
+    out = {"ok": True, "xpin_off": d.get("xpin") in ("0", "NA"), "missing": miss, "groups": {}}
     for gid in ids:
         out["groups"][gid] = _state_lib(gid, d) if KINDS[gid] == "lib" else _state_noelon(d)
+    reloc = {}
+    for gid in lib_ids:
+        n = int(((_layout().get(gid) or {}).get("n")) or 0)
+        if n:
+            reloc[gid] = n
+    if reloc:
+        out["relocated"] = reloc  # 换构建：本组按 .dynsym 重定位过的条目数
+    if rnotes:
+        out["reloc_notes"] = rnotes
     return out
 
 
@@ -204,10 +371,10 @@ def apply_lib(gid):
     g = BY_ID[gid]
     steps = []
 
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    ok, det, _skipped = mcu_mod.xpin_off()
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
     if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
 
     # 副本不存在才从原版复制（之后一直复用同一份，六组叠加）
     vars_ = sorted({p["var"] for p in g["patches"]})
@@ -222,25 +389,46 @@ def apply_lib(gid):
     if not ok:
         return {"ok": False, "msg": "复制副本失败：%s" % e, "steps": steps}
 
-    # 逐处核对：必须是「原版」或「已打过」之一，否则说明固件不符，中止
+    # 逐处核对：必须是「原版」或「已打过」之一；对不上说明换构建 → 按 .dynsym 重定位后再核对
     d, err = _probe([gid])
     if d is None:
         return {"ok": False, "msg": "读取副本失败：%s" % err, "steps": steps}
-    bad = []
-    for i, p in enumerate(g["patches"]):
-        cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
-        if cur != p["old"].lower() and cur != p["new"].lower():
-            bad.append("%s@%d 期望 %s 或 %s，实得 %s"
-                       % (p["var"], p["off"], p["old"], p["new"], cur or "空"))
+    pats = _eff_patches(gid)
+
+    def _bad(ps):
+        out = []
+        for i, p in enumerate(ps):
+            cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
+            if cur != p["old"].lower() and cur != p["new"].lower():
+                out.append("%s@%d 期望 %s 或 %s，实得 %s"
+                           % (p["var"], p["off"], p["old"], p["new"], cur or "空"))
+        return out
+
+    bad = _bad(pats)
+    if bad and any(p.get("sym") for p in g["patches"]):
+        # 内置偏移对不上：可能换构建（fsd-cn），也可能上次的重定位缓存已过期
+        # （车机刷回原构建）→ 一律强制重算（.dynsym 已缓存，纯本地查询，很快）
+        nrel, notes = _ensure_layout(gid, vars_, force=True)
+        pats = _eff_patches(gid)
+        d_new, _ = _probe([gid])
+        if d_new is not None:
+            d = d_new
+        bad = _bad(pats)
+        steps.append({"step": "按 .dynsym 重定位（换构建）", "ok": not bad,
+                      "detail": "重定位 %d 处%s" % (nrel, ("；" + "；".join(notes[:2])) if notes else "")})
     if bad:
+        nosym = sum(1 for p in pats if not p.get("sym"))
         return {"ok": False, "steps": steps,
-                "msg": "有 %d 处字节与预期不符（固件版本不同？），已中止" % len(bad),
+                "msg": ("有 %d 处字节与预期不符（固件版本不同）。本组 %d 处里 %d 处没有导出符号、"
+                        "无法按 .dynsym 重定位，这个构建仍需适配，已中止" % (len(bad), len(pats), nosym))
+                       if nosym else
+                       ("有 %d 处字节与预期不符，按 .dynsym 重定位后仍对不上，已中止" % len(bad)),
                 "checks": [{"id": k + 1, "expect": b, "got": "", "ok": False}
                            for k, b in enumerate(bad[:8])]}
 
-    cmds = [_hexdd(FILES[p["var"]]["copy"], p["off"], p["new"]) for p in g["patches"]]
+    cmds = [_hexdd(FILES[p["var"]]["copy"], p["off"], p["new"]) for p in pats]
     ok, o, e = ssh_ok(" && ".join(cmds), timeout=90)
-    steps.append({"step": "写入补丁（%d 处）" % len(g["patches"]), "ok": ok,
+    steps.append({"step": "写入补丁（%d 处）" % len(pats), "ok": ok,
                   "detail": (o or e).strip()[-200:]})
     if not ok:
         return {"ok": False, "msg": "写补丁失败：%s" % e, "steps": steps}
@@ -248,7 +436,7 @@ def apply_lib(gid):
     d2, err2 = _probe([gid])
     checks = []
     if d2 is not None:
-        for i, p in enumerate(g["patches"]):
+        for i, p in enumerate(pats):
             got = (d2["bt"].get("%s_%d" % (gid, i)) or "").lower()
             checks.append({"id": i + 1, "expect": p["new"].lower(), "got": got,
                            "ok": got == p["new"].lower()})
@@ -278,6 +466,7 @@ def apply_lib(gid):
                           "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
+    _note_group(gid, True)
     return {"ok": True,
             "msg": "已启用「%s」。车机重启后挂载失效，需回本页重跑。" % TITLES[gid],
             "steps": steps, "checks": checks}
@@ -291,9 +480,12 @@ def revert_lib(gid):
     d, err = _probe([gid])
     if d is None:
         return {"ok": False, "msg": "读取副本失败：%s" % err, "steps": steps}
+    d, rnotes = _reloc_if_unknown([gid], d)   # 换构建 + 缓存丢失 → 补算后再认字节
+    if rnotes:
+        steps.append({"step": "按 .dynsym 重定位（换构建）", "ok": True, "detail": "；".join(rnotes)[:200]})
 
     cmds = []
-    for i, p in enumerate(g["patches"]):
+    for i, p in enumerate(_eff_patches(gid)):
         cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
         if cur == p["new"].lower():
             cmds.append(_hexdd(FILES[p["var"]]["copy"], p["off"], p["old"]))
@@ -308,8 +500,9 @@ def revert_lib(gid):
     others = [x for x in ALL_IDS if KINDS[x] == "lib" and x != gid]
     d2, _ = _probe(others) if others else ({"bt": {}}, "")
     gui_guard = mcu_mod.gui_guard_active()   # A 区哨兵回放的 GUI 守卫也在用 CG 副本
+    wf = mcu_mod.webcam_full_active()        # 「能力全放开」也在用 CG/CV 副本
     for var in sorted({p["var"] for p in g["patches"]}):
-        still = (var == "CG" and gui_guard)
+        still = (var == "CG" and gui_guard) or (wf and var in ("CG", "CV"))
         for gid2 in others:
             for i, p in enumerate(BY_ID[gid2]["patches"]):
                 if p["var"] != var:
@@ -336,6 +529,7 @@ def revert_lib(gid):
                           % (svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
+    _note_group(gid, False)
     return {"ok": True, "msg": "已回滚「%s」" % TITLES[gid], "steps": steps}
 
 
@@ -389,6 +583,8 @@ def apply_noelon():
 
     st = status(["noelon"])
     good = bool(st.get("ok")) and st["groups"]["noelon"]["state"] == "on"
+    if good:
+        _note_group("noelon", True)
     return {"ok": good,
             "msg": "已禁用 17 个后台服务并封堵 odin 远程执行面" if good
                    else "部分步骤未完成，请看明细",
@@ -407,6 +603,7 @@ def revert_noelon():
     ok, o, e = ssh_ok("; ".join(cmds) + "; sv restart odin-engine 2>/dev/null; echo done",
                       timeout=120)
     steps.append({"step": "恢复 odin 三个脚本", "ok": ok, "detail": (o or e).strip()[-80:]})
+    _note_group("noelon", False)
     return {"ok": True, "msg": "已恢复后台服务与 odin 脚本", "steps": steps}
 
 

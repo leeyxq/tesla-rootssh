@@ -9,17 +9,27 @@ SCRIPTS="$APP/Contents/Resources/scripts"
 echo "[1/5] 编译 SwiftUI ..."
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+# 目标 macOS 13.0：deployment target 不能跟着本机 SDK 走（2026 的 Xcode 26 默认
+# 产物 minos 26.0，macOS 15 直接拒绝启动）。同时出 arm64 + x86_64 做 universal。
+DEPLOY=13.0
+SDK="$(xcrun --show-sdk-path)"
+BIN_ARM="$(mktemp -u).arm64"
+BIN_X86="$(mktemp -u).x86_64"
 swiftc -swift-version 5 -parse-as-library -O \
-    -target arm64-apple-macosx26.0 -sdk "$(xcrun --show-sdk-path)" \
-    -framework SwiftUI -framework AppKit \
-    $BIN -o "$APP/Contents/MacOS/RootSSH"
+    -target arm64-apple-macosx$DEPLOY -sdk "$SDK" \
+    -framework SwiftUI -framework AppKit $BIN -o "$BIN_ARM"
+swiftc -swift-version 5 -parse-as-library -O \
+    -target x86_64-apple-macosx$DEPLOY -sdk "$SDK" \
+    -framework SwiftUI -framework AppKit $BIN -o "$BIN_X86"
+lipo -create "$BIN_ARM" "$BIN_X86" -output "$APP/Contents/MacOS/RootSSH"
+rm -f "$BIN_ARM" "$BIN_X86"
 
 echo "[2/5] 拷贝后端脚本 ..."
 mkdir -p "$SCRIPTS"
 cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
    usbdisk.py netinfo.py make_fixip.py make_usb.py car_config.py ../shared/config_snapshot.py catalog.tsv \
    mcu_mod.py qtcarserver.py car_patch.py tesla_groups.py \
-   sr_enhance.py lane_smooth_data.py "$SCRIPTS/"
+   sr_enhance.py lane_smooth_data.py eap_mod.py restore.py trs_state.py "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."

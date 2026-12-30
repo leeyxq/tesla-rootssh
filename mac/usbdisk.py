@@ -356,7 +356,7 @@ def disk_info(dev: str) -> dict:
     total = int(pl.get('TotalSize') or pl.get('Size') or 0)
     bps = int(pl.get('DeviceBlockSize') or 512)
     model = pl.get('MediaName') or pl.get('IORegistryEntryName') or diskname
-    return dict(node='/dev/' + base, raw='/dev/' + base.replace('disk', 'rdisk'),
+    return dict(node='/dev/' + base, raw='/dev/' + diskname.replace('disk', 'rdisk', 1),
                 model=str(model).strip(), total_bytes=total, bps=bps,
                 sectors=total // 512)
 

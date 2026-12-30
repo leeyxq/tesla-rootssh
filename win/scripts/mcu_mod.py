@@ -98,16 +98,77 @@ HL_ORIG = "/tmp/hl_run.orig"
 HL_PATCHED = "/tmp/hl_run.patched"
 CAM_DV = "GUI_mobileCameraAccessEnabled"
 
+# ── 摄像头全能力放开（参考 ZZctines/tesla-infoz-webcam-unlock）──
+# 三个库各有一份独立的摄像头能力判定，互不共用：
+#   QtCarServer  = 手机请求放行（WebcamCommandHandler::checkWebcamAllowed）
+#   libQtCarGUI  = 车机界面开关/文案/哨兵预览
+#   libQtCarVAPI = 上报给手机的能力值（webcam_supported 等）——只改前两个，手机端仍显示「车辆禁用了远程摄像头访问」
+# 全部按「符号名」动态定位（别的固件也能用，不写死偏移）。入口恒真：
+#   b0 01 c3 90 90 = mov al,1; ret; nop;nop
+#   b0 00 c3 90 90 = mov al,0; ret; nop;nop（webcamInteriorOnlyMode 必须 false，否则退化成「只准看车内」）
+VAPI_LIB = "/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0"
+VAPI_COPY = "/var/car-menu/libVAPI.patch"
+VAPI_SVC = "qtcar-vehicle"
+FLAG_PHOTO = "/tmp/dashcam/remote_photobooth_enabled"
+ENTRY_TRUE5 = "b001c39090"
+ENTRY_FALSE5 = "b000c39090"
+
+# QtCarServer 的遥测录像回放三处（A 区一键启用），按符号名定位：
+QCS_SYMS = [
+    ("hasMobileDashcamViewer", "_ZN12VehicleUtils22hasMobileDashcamViewerEv"),
+    ("mobileDashcamViewerEnabled", "_ZN12VehicleUtils26mobileDashcamViewerEnabledEv"),
+    ("hasWebcamFeature", "_ZN12VehicleUtils16hasWebcamFeatureEv"),
+]
+# 全能力放开：三库共有的 10 个 VehicleUtils::* 布尔能力函数（入口恒真）
+WEBCAM_SYMS = [
+    ("hasWebcamCapabilities", "_ZN12VehicleUtils21hasWebcamCapabilitiesEv"),
+    ("hasWebcamFeature", "_ZN12VehicleUtils16hasWebcamFeatureEv"),
+    ("hasMobileDashcamViewer", "_ZN12VehicleUtils22hasMobileDashcamViewerEv"),
+    ("mobileDashcamViewerEnabled", "_ZN12VehicleUtils26mobileDashcamViewerEnabledEv"),
+    ("webcamSupportsSummon", "_ZN12VehicleUtils20webcamSupportsSummonEv"),
+    ("hasSentryPreviewsFeature", "_ZN12VehicleUtils24hasSentryPreviewsFeatureEv"),
+    ("hasSentryPreviewsEnabled", "_ZN12VehicleUtils24hasSentryPreviewsEnabledEv"),
+    ("webcamSupportsSelfie", "_ZN12VehicleUtils20webcamSupportsSelfieEv"),
+    ("isCabinCameraEnabled", "_ZN12VehicleUtils20isCabinCameraEnabledEv"),
+    ("remotePhotoboothEnabled", "_ZN12VehicleUtils23remotePhotoboothEnabledEv"),
+]
+# 仅 GUI 有的设置页可用性判断
+GUI_EXTRA_SYMS = [("WebCamSettings::isAvailable", "_ZN14WebCamSettings11isAvailableEv")]
+
 
 def emit(o):
     print(json.dumps(o, ensure_ascii=False))
+
+
+def note_state(key, on=True):
+    """记录「已启用过的模块」，供车机重启后 restore.py 一键重放。失败不挡主流程。"""
+    try:
+        import trs_state
+        trs_state.set_flag(key, on)
+    except Exception:
+        pass
+
+
+def _state_flag(key):
+    """读 trs_state 里某个模块是否已启用（读不到按 False）。"""
+    try:
+        import trs_state
+        return bool(trs_state.get().get(key))
+    except Exception:
+        return False
+
+
+# 非交互 SSH 的 PATH 是 /bin:/sbin:/usr/bin:/usr/sbin，不含 /usr/local/bin ——
+# 直接 `sdv` / `lv` / `ldvs` 会 command not found（2026.26.200.11 fsd-cn 实测）。
+# 给每条 ssh 命令前置 PATH 修正，所有模块（mcu/car_patch/eap/restore）都受益。
+_PATH_PREFIX = "export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH; "
 
 
 def ssh(cmd, timeout=90):
     args = [_ssh_exe(), "-i", SSH_KEY, "-p", SSH_PORT,
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + KNOWN_HOSTS,
             "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
-            TARGET, cmd]
+            TARGET, _PATH_PREFIX + cmd]
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
@@ -126,6 +187,28 @@ def ssh_ok(cmd, timeout=90):
 def tunnel_up():
     ok, o, _ = ssh_ok("echo __TRS_OK__", timeout=10)
     return ok and "__TRS_OK__" in o
+
+
+def xpin_off():
+    """关 xpin；没有 xpin 模块（/sys/kernel/security/xpin/enforce 不存在，
+    如 2026.26.200.11 fsd-cn）时直接算成功（无 xpin 也能正常 bind-mount）。
+    返回 (ok, detail, skipped)。"""
+    ok, o, e = ssh_ok(
+        "if [ -e %s ]; then echo 0 > %s && cat %s; else echo __NO_XPIN__; fi"
+        % (XPIN, XPIN, XPIN), timeout=20)
+    if not ok:
+        return False, (e or "").strip(), False
+    if "__NO_XPIN__" in (o or ""):
+        return True, "无 xpin 模块，跳过（SKIP_NO_XPIN）", True
+    return True, (o or "").strip(), False
+
+
+def xpin_on():
+    """回滚时恢复 xpin；没有模块就跳过（不报错）。"""
+    ok, o, e = ssh_ok(
+        "if [ -e %s ]; then echo 1 > %s; cat %s; else echo __NO_XPIN__; fi"
+        % (XPIN, XPIN, XPIN), timeout=20)
+    return ok, (o or e).strip()
 
 
 def hexdd(offset, hexbytes):
@@ -268,6 +351,50 @@ def _sym_stname(path, dynstr, sym):
     return None, "在 %s 的 .dynstr 里找不到符号名 %s" % (path, sym)
 
 
+_DYN_CACHE = {}
+
+
+def _dynsym_blob(path, lay):
+    """把 .dynsym 一次拉回本地（base64），进程内缓存。
+
+    以前每查一个符号就在车机上跑一遍 `od .dynsym | tr | fold | awk`——
+    一个库 10 个符号就是 10 遍几 MB 的文本管道，MCU2 上要几十秒。
+    现在 .dynsym 只取一次（~3MB），之后每个符号的索引查找都在本地做。
+    返回 (bytes, err)。
+    """
+    dynsym = lay["secs"].get(".dynsym")
+    if not dynsym:
+        return None, "%s 缺 .dynsym（被 strip 过？）" % path
+    key = (path, dynsym["off"], dynsym["size"])
+    hit = _DYN_CACHE.get(key)
+    if hit is not None:
+        return hit, None
+    cmd = ("tail -c +%d %s 2>/dev/null | head -c %d | base64 | tr -d '\\n'"
+           % (dynsym["off"] + 1, path, dynsym["size"]))
+    ok, o, _ = ssh_ok(cmd, timeout=300)
+    if not ok:
+        return None, "%s 读取 .dynsym 失败" % path
+    try:
+        ds = base64.b64decode((o or "").strip() or b"")
+    except Exception:
+        return None, "%s 的 .dynsym base64 解码失败" % path
+    if len(ds) < 24:
+        return None, "%s 的 .dynsym 为空" % path
+    _DYN_CACHE[key] = ds
+    return ds, None
+
+
+def _sym_index(ds, st_name):
+    """在 .dynsym 里找 st_name 下标（按 24 字节记录首 4 字节比对）。找不到返回 None。"""
+    pat = struct.pack("<I", st_name)
+    i = ds.find(pat, 0)
+    while i >= 0:
+        if i % 24 == 0:
+            return i // 24
+        i = ds.find(pat, i + 1)
+    return None
+
+
 def _sym_off(path, lay, sym):
     """符号名 → 文件偏移的入口地址 + 原始 6 字节。
 
@@ -280,16 +407,24 @@ def _sym_off(path, lay, sym):
     st_name, err = _sym_stname(path, dynstr, sym)
     if st_name is None:
         return None, err
-    pat = struct.pack("<I", st_name).hex()
-    cmd = ("dd if=%s bs=1 skip=%d count=%d 2>/dev/null | od -An -v -tx1 "
-           "| tr -d ' \\n' | fold -w 48 "
-           "| awk -v p=%s 'index($0,p)==1{print NR-1; exit}'"
-           % (path, dynsym["off"], dynsym["size"], pat))
-    ok, o, _ = ssh_ok(cmd, timeout=180)
-    idx_s = (o or "").strip()
-    if not idx_s.isdigit():
-        return None, "%s 在 %s 的 .dynsym 里找不到对应的符号记录" % (sym, path)
-    rec = _rd(path, dynsym["off"] + int(idx_s) * 24, 24)
+    ds, derr = _dynsym_blob(path, lay)
+    if ds is not None:
+        i = _sym_index(ds, st_name)
+        if i is None:
+            return None, "%s 在 %s 的 .dynsym 里找不到对应的符号记录" % (sym, path)
+        rec = ds[i * 24:(i + 1) * 24]
+    else:
+        # .dynsym 拉不回来（超时/内存）→ 退回在车机上 grep 的旧路径
+        pat = struct.pack("<I", st_name).hex()
+        cmd = ("tail -c +%d %s 2>/dev/null | head -c %d | od -An -v -tx1 "
+               "| tr -d ' \\n' | fold -w 48 "
+               "| awk -v p=%s 'index($0,p)==1{print NR-1; exit}'"
+               % (dynsym["off"] + 1, path, dynsym["size"], pat))
+        ok, o, _ = ssh_ok(cmd, timeout=180)
+        idx_s = (o or "").strip()
+        if not idx_s.isdigit():
+            return None, "%s 在 %s 的 .dynsym 里找不到对应的符号记录" % (sym, path)
+        rec = _rd(path, dynsym["off"] + int(idx_s) * 24, 24)
     if not rec or len(rec) < 24:
         return None, "读 .dynsym 记录失败（%s）" % sym
     st_shndx = struct.unpack_from("<H", rec, 6)[0]
@@ -324,6 +459,75 @@ def _gui_locate(syms=None, path=None):
             return {"ok": False, "msg": err}
         out[key] = r
     return dict(ok=True, **out)
+
+
+def _locate_qcs_patches():
+    """按符号名定位 QtCarServer 的三处（has/enabled/webcamFeature）入口，
+    统一把入口写成 ENTRY_TRUE5（mov al,1;ret）。取代以前写死的 DEFAULT_PATCHES 偏移
+    —— 硬偏移换固件就会打错函数，而且旧「回读校验」只核对写入不发现问题。
+    返回 (patches, err)。patches 里每项 {id,what,offset,old,new,sym}。
+    """
+    lay = _elf_layout(BINPATH)
+    if lay is None:
+        return None, "读取 QtCarServer 的 ELF 头/节表失败（文件不在或格式不对）"
+    out = []
+    for i, (what, sym) in enumerate(QCS_SYMS, start=1):
+        r, err = _sym_off(BINPATH, lay, sym)
+        if r is None:
+            return None, "%s：%s" % (what, err)
+        out.append({"id": i, "what": what, "offset": r["off"],
+                    "old": r["old"], "new": ENTRY_TRUE5, "sym": sym})
+    return out, None
+
+
+def _patch_sym_entries(path, targets, skip_names=frozenset(), false_names=frozenset()):
+    """在 path（已备好的副本）上按符号名把各函数入口打成恒真（或 false_names 里的恒假）。
+
+    - skip_names：这些函数跳过（GUI 上与 A 区 GUI 守卫重叠的两处，避免覆盖守卫字节）。
+    - 幂等：入口已是目标 5 字节就跳过。
+    - 返回 (dict, err)：dict = {ok, written:[{name,off,ok,bytes}], skipped:[{name,status}]}。
+    """
+    lay = _elf_layout(path)
+    if lay is None:
+        return None, "读取 %s 的 ELF 表失败" % path
+    plan = []
+    for name, sym in targets:
+        if name in skip_names:
+            plan.append((name, None, None, "skip(guard)"))
+            continue
+        r, err = _sym_off(path, lay, sym)
+        if r is None:
+            plan.append((name, None, None, "miss: " + err))
+            continue
+        tgt = ENTRY_FALSE5 if name in false_names else ENTRY_TRUE5
+        cur5 = (r["old"] or "")[:10]
+        if cur5 == tgt:
+            plan.append((name, r["off"], tgt, "already"))
+        else:
+            plan.append((name, r["off"], tgt, "write"))
+
+    cmds = [hexdd_at(path, off, tgt) for (n, off, tgt, st) in plan if st == "write"]
+    if cmds:
+        ok, o, e = ssh_ok(" && ".join(cmds), timeout=120)
+        if not ok:
+            return None, "写补丁失败：%s" % (e or o)
+
+    todo = [(n, off, tgt) for (n, off, tgt, st) in plan if st in ("write", "already")]
+    parts = []
+    for i, (n, off, tgt) in enumerate(todo):
+        parts.append("echo P%d $(od -An -v -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n')"
+                     % (i, off, len(tgt) // 2, path))
+    got = {}
+    if parts:
+        ok, o, _ = ssh_ok("; ".join(parts), timeout=60)
+        for line in (o or "").splitlines():
+            p = line.split()
+            if len(p) == 2 and p[0].startswith("P") and p[0][1:].isdigit():
+                got[int(p[0][1:])] = p[1].lower()
+    written = [{"name": n, "off": off, "ok": got.get(i) == tgt, "bytes": got.get(i)}
+               for i, (n, off, tgt) in enumerate(todo)]
+    skipped = [{"name": n, "status": st} for (n, off, tgt, st) in plan if st == "skip(guard)" or st.startswith("miss")]
+    return {"ok": all(x["ok"] for x in written), "written": written, "skipped": skipped}, None
 
 
 def _gui_meta():
@@ -390,7 +594,8 @@ def _cg_patches_in_use():
     if d is None:
         return True
     for gid in ids:
-        for i, p in enumerate(car_patch.BY_ID[gid]["patches"]):
+        # 用 _eff_patches：换构建（fsd-cn）时补丁偏移是符号重定位后的，不能看内置偏移
+        for i, p in enumerate(car_patch._eff_patches(gid)):
             if p["var"] != "CG":
                 continue
             cur = (d["bt"].get("%s_%d" % (gid, i)) or "").lower()
@@ -657,11 +862,24 @@ def _umount_all(target, tries=8):
 
 
 def revert_gui(stop_svc=True):
-    """还原 GUI 三处补丁字节；副本没人用了就停 qtcar → 卸挂载 → 删副本 → 起 qtcar。"""
+    """还原 GUI 三处补丁字节；副本没人用了就停 qtcar → 卸挂载 → 删副本 → 起 qtcar。
+    没有 gui_guard.json（比如只启用过「能力全放开」，没跑过 A 区守卫）但 GUI 副本
+    仍被挂载时，也要走卸载清理，否则 /var/car-menu/libGUI.patch 会残留。"""
     steps = []
     m = _gui_meta()
     ents = _gui_entries(m)
     if not ents:
+        if _is_mounted(GUI_LIB) and not _cg_patches_in_use():
+            if stop_svc:
+                ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % GUI_SVC, timeout=30)
+            uok, udet = _umount_all(GUI_LIB)
+            ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (GUI_COPY, GUI_GUARD), timeout=60)
+            steps.append({"step": "卸载并清理 libQtCarGUI 副本（无守卫记录）", "ok": uok and ok,
+                          "detail": "%s；%s" % (udet, (o or e).strip()[:120])})
+            if stop_svc:
+                ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; echo up" % (GUI_SVC, GUI_SVC),
+                       timeout=60)
+            return steps
         steps.append({"step": "还原 GUI 侧补丁", "ok": True, "detail": "无 GUI 守卫记录，跳过"})
         return steps
     cur = _gui_bytes_any(ents)
@@ -766,6 +984,8 @@ def apply_live(do_restart=True):
     ok, o, e = ssh_ok(cmd, timeout=60)
     steps.append({"step": "打开 %s" % CAM_DV, "ok": "cam=1" in (o or ""),
                   "detail": (o or e).strip()[-120:]})
+    if "cam=1" in (o or ""):
+        note_state("live", True)
     return steps, "cam=1" in (o or "")
 
 
@@ -781,7 +1001,406 @@ def revert_live():
     steps.append({"step": "清理 hermes-livestream 副本", "ok": ok, "detail": (o or e).strip()})
     ok, o, e = ssh_ok("sdv %s false; echo done" % CAM_DV, timeout=30)
     steps.append({"step": "关闭 %s" % CAM_DV, "ok": ok, "detail": (o or e).strip()})
+    note_state("live", False)
     return steps
+
+
+# ---------------------------------------------------------------- 摄像头能力全放开
+
+def apply_webcam_full(do_restart=True):
+    """摄像头全能力放开（参考 ZZctines/tesla-infoz-webcam-unlock）。
+
+    对 QtCarServer / libQtCarGUI / libQtCarVAPI 三个库，按符号名把 10 个 VehicleUtils 能力
+    函数入口打成恒真（b001c39090），webcamInteriorOnlyMode 有符号则恒假（b000c39090，取消
+    「仅内舱」）；建 dashcam/photobooth 两个标志文件；bind-mount 并重启三服务。
+    全部幂等、缺符号自动跳过、GUI 上与 A 区守卫重叠的两处不碰。
+    """
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通"}
+    steps = []
+
+    ok, det, _skipped = xpin_off()
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
+    if not ok:
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
+
+    files = [
+        ("QtCarServer", BINPATH, PATCHED, SVC, WEBCAM_SYMS, frozenset(), frozenset()),
+        ("libQtCarGUI", GUI_LIB, GUI_COPY, GUI_SVC, WEBCAM_SYMS + GUI_EXTRA_SYMS,
+         frozenset({"hasMobileDashcamViewer", "mobileDashcamViewerEnabled"}), frozenset()),
+        ("libQtCarVAPI", VAPI_LIB, VAPI_COPY, VAPI_SVC, WEBCAM_SYMS, frozenset(),
+         frozenset({"webcamInteriorOnlyMode"})),
+    ]
+    overall = True
+    for label, orig, copy, svc, syms, skip, falses in files:
+        exok, exo, _ = ssh_ok("test -f %s && echo ok" % orig, timeout=20)
+        if not (exok and "ok" in (exo or "")):
+            steps.append({"step": "%s：原文件不存在，跳过" % label, "ok": True, "detail": orig})
+            continue
+
+        # 可执行文件副本必须保留 +x（否则 bind-mount 后 qtcar-carserver 起不来）；.so 用 644。
+        # 共享副本已存在就复用（可能已打上 A 区守卫 / B 区补丁，不能重 cp 覆盖）。
+        mode = "755" if orig == BINPATH else "644"
+        cpok, cpo, _ = ssh_ok(
+            "mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod %s %s && echo copied; "
+            "else echo exists; fi" % (copy, orig, copy, mode, copy), timeout=180)
+        if not (cpok and ("copied" in (cpo or "") or "exists" in (cpo or ""))):
+            steps.append({"step": "%s 准备副本" % label, "ok": False, "detail": (cpo or "").strip()[:200]})
+            overall = False
+            continue
+        if orig == BINPATH:
+            # 副本可能正被运行中的 qtcar-carserver 映射（A 区启用过时）→ 先停再改，否则 dd 会 ETXTBSY
+            ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % svc, timeout=30)
+            stopped_bin = True
+        else:
+            stopped_bin = False
+
+        pr, err = _patch_sym_entries(copy, syms, skip_names=skip, false_names=falses)
+        if pr is None:
+            steps.append({"step": "%s 打补丁" % label, "ok": False, "detail": err})
+            overall = False
+            if stopped_bin:
+                # 已经停了服务就一定要拉起来，不管 do_restart（否则车机少一个服务）
+                ssh_ok("sv start %s 2>/dev/null; echo up" % svc, timeout=60)
+            continue
+        n_ok = sum(1 for x in pr["written"] if x["ok"])
+        n_miss = len([s for s in pr["skipped"] if s["status"].startswith("miss")])
+        guardnames = ",".join(s["name"] for s in pr["skipped"] if s["status"] == "skip(guard)")
+        detail = "定位+写入 %d 处通过" % n_ok
+        if guardnames:
+            detail += "；守卫已覆盖跳过：" + guardnames
+        if n_miss:
+            detail += "；%d 个符号缺失" % n_miss
+        steps.append({"step": "%s 能力函数打补丁" % label, "ok": pr["ok"], "detail": detail})
+        overall = overall and pr["ok"]
+
+        mq, mo, _ = ssh_ok("awk -v t=%s '$2==t{print \"m\"}' /proc/mounts" % orig, timeout=20)
+        if "m" not in (mo or ""):
+            mk, mo2, me = ssh_ok(
+                "mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null "
+                "&& awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts" % (copy, orig, orig, orig),
+                timeout=60)
+            steps.append({"step": "%s bind-mount" % label, "ok": mk and "mounted" in (mo2 or ""),
+                          "detail": (mo2 or me).strip()})
+            overall = overall and mk and ("mounted" in (mo2 or ""))
+        if do_restart:
+            rk, ro, re_ = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 3; "
+                                 "sv status %s 2>/dev/null | head -1" % (svc, svc, svc), timeout=90)
+            steps.append({"step": "重启 %s" % svc, "ok": rk, "detail": (ro or re_).strip()})
+        elif stopped_bin:
+            # do_restart=False 但刚才为改二进制停了它 → 也得拉回来
+            ssh_ok("sv start %s 2>/dev/null; echo up" % svc, timeout=60)
+
+    ok, o, e = ssh_ok(
+        "mkdir -p /tmp/dashcam; printf '\\n' > %s; printf '\\n' > %s; "
+        "chown tesla:tesla %s %s 2>/dev/null; chmod 770 %s %s; echo created"
+        % (FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO, FLAG, FLAG_PHOTO), timeout=30)
+    steps.append({"step": "建 dashcam / photobooth 标志文件", "ok": ok and "created" in (o or ""),
+                  "detail": "remote_dashcam_enabled + remote_photobooth_enabled"})
+    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true && sdv GUI_CamViewerServiceEnabled true "
+                      "&& echo sdv_ok", timeout=40)
+    steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
+                  "detail": (o or e).strip()[-200:]})
+
+    bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("webcam_full", True)
+    return {"ok": not bad,
+            "msg": ("摄像头能力已全放开（实时/自拍/拍照/哨兵预览）。手机端仍需 App 侧补丁；"
+                    "实时画面需开哨兵模式 + LSPosed 模块") if not bad
+                   else "有步骤失败：%s" % ", ".join(s["step"] for s in bad),
+            "steps": steps}
+
+
+def _lib_in_use_by_groups(var):
+    """B 区库补丁组是否仍在用这个库副本（有组 state==on）。用于决定回滚全放开时
+    能不能直接把共享副本卸掉/删掉。"""
+    try:
+        st = car_patch_status_all()
+        if not st.get("ok"):
+            return False
+        for gid, g in (st.get("groups") or {}).items():
+            if gid == "noelon":
+                continue
+            if g.get("state") == "on" and var in (g.get("vars") or []):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def revert_webcam_full():
+    """回滚全能力放开：先单独卸 VAPI（revert() 不管它），再走完整回滚。
+    最后必须把 qtcar-vehicle 拉起来（revert() 只重启 qtcar-carserver/qtcar）。"""
+    steps = []
+    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % VAPI_SVC, timeout=30)
+    steps.append({"step": "停止 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
+    if _is_mounted(VAPI_LIB):
+        uok, udet = _umount_all(VAPI_LIB)
+        steps.append({"step": "卸载 libQtCarVAPI", "ok": uok, "detail": udet})
+    # 只有 B 区也没在用 VAPI 副本时才删它（否则会把 B 区补丁一起抹掉）
+    if _lib_in_use_by_groups("CV"):
+        steps.append({"step": "保留 libQtCarVAPI 副本（B 区库补丁组仍在使用）", "ok": True, "detail": VAPI_COPY})
+    else:
+        ok, o, e = ssh_ok("rm -f %s; echo cleaned" % VAPI_COPY, timeout=30)
+        steps.append({"step": "清理 libQtCarVAPI 副本", "ok": ok, "detail": (o or e).strip()})
+    rv = revert()
+    steps.extend(rv.get("steps", []))
+    # 停过 qtcar-vehicle 就得拉起来（revert() 只重启 qtcar-carserver/qtcar）；
+    # 若 B 区库组仍在用 VAPI，revert() 之后它还得继续跑，不能留成 stopped。
+    ok, o, e = ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 3; "
+                      "sv status %s 2>/dev/null | head -1" % (VAPI_SVC, VAPI_SVC, VAPI_SVC), timeout=90)
+    steps.append({"step": "重启 qtcar-vehicle", "ok": ok, "detail": (o or e).strip()})
+    allok = all(s["ok"] for s in steps)
+    if allok:
+        note_state("webcam_full", False)
+    return {"ok": allok, "steps": steps,
+            "msg": "已回滚摄像头全放开" if allok else "回滚有未完成步骤"}
+
+
+def car_patch_status_all():
+    """跨模块调用 car_patch.status(ALL_IDS)（延迟 import，避免循环依赖）。"""
+    try:
+        import car_patch
+        return car_patch.status(car_patch.ALL_IDS)
+    except Exception:
+        return {"ok": False}
+
+
+def webcam_full_active():
+    """「能力全放开」是否处于启用状态（trs_state 里记了 webcam_full）。
+    给 car_patch.revert_lib 用：还在用共享 CG/CV 副本时不要把它卸掉删掉。"""
+    try:
+        import trs_state
+        return bool(trs_state.get().get("webcam_full"))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 开摄像头不闪灯
+#
+# 现象：手机 / 车机打开实时摄像头（哨兵实时预览 / 车内摄像头）时，车头大灯闪一下。
+# 根因：WebcamCommandHandler::headlightTimerTick() 是个定时器 tick，摄像头会话激活期间
+#       把 DataValue GUI_headLightFlashRequest 写成 1（"请求闪灯"），闪 N 下就停。
+#       不是补光，是一次主动的灯光请求；startWebcam 里没有灯光代码，切断点必须在 tick 本体。
+# 做法：函数入口 3 字节换成 31 c0 c3（xor eax,eax; ret）→ tick 空转，不写任何 DataValue。
+#       原厂入口 41 57 41（push r15; push r14 首字节），整段 3 字节一起换才栈平衡
+#       （没压栈就 ret → 栈指针跟进入时一致；后面的 pop r15/r14 根本执行不到）。
+#       只关「开摄像头那一下」，视频/音频/WebRTC、接近灯、回家照明、远光、转向灯全不动。
+# 按符号名定位（偏移随固件变，不能写死）。与 A 区 / 能力全放开共用 PATCHED 这份副本。
+SYM_HEADLIGHT = "_ZN20WebcamCommandHandler18headlightTimerTickEv"
+HEADLIGHT_OLD = "415741"
+HEADLIGHT_NEW = "31c0c3"
+NOFLASH_OFF = "/var/car-menu/noflash.off"   # 记录的入口偏移（status 便宜地回读字节用）
+
+
+def _hl_locate(path):
+    """在 QtCarServer（或共享副本）里按符号名找 headlightTimerTick 入口。
+
+    返回 (dict, err)；dict = {"off", "old3", "size"}，old3 是入口 3 字节 hex。
+    """
+    lay = _elf_layout(path)
+    if lay is None:
+        return None, "读取 %s 的 ELF 头/节表失败（文件不在或格式不对）" % path
+    r, err = _sym_off(path, lay, SYM_HEADLIGHT)
+    if r is None:
+        return None, err
+    return {"off": r["off"], "old3": (r["old"] or "")[:6].lower(), "size": r["size"]}, None
+
+
+def _qtc_shared_other_active():
+    """QtCarServer 共享副本上还有别的补丁在用（A 区哨兵回放 / 能力全放开）。
+    noflash 回滚时据此决定能不能卸挂载 + 删副本（同 webcam_full_active 的做法读 trs_state）。"""
+    try:
+        import trs_state
+        d = trs_state.get()
+        return bool(d.get("mcu") or d.get("webcam_full"))
+    except Exception:
+        return False
+
+
+def apply_noflash(do_restart=True):
+    """开摄像头不闪灯：headlightTimerTick 入口短路（31 c0 c3）。
+
+    共用 /tmp/QtCarServer.patched：没有副本才从原版 cp（chmod 755，/var 是 noexec）；
+    已有就复用 —— 不整份覆写，否则会把 A 区 / 能力全放开的字节冲掉。
+    """
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通"}
+    steps = []
+
+    ok, det, _skipped = xpin_off()
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
+    if not ok:
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
+
+    # 1) 准备共享副本（缺了才建；可执行文件副本必须 755，否则 bind-mount 后起不来）
+    ok, o, e = ssh_ok(
+        "mkdir -p /var/car-menu; if [ ! -f %s ]; then cp -f %s %s && chmod 755 %s && echo copied; "
+        "else echo exists; fi" % (PATCHED, BINPATH, PATCHED, PATCHED), timeout=180)
+    steps.append({"step": "准备 QtCarServer 共享副本", "ok": ok and ("copied" in (o or "") or "exists" in (o or "")),
+                  "detail": (o or e).strip()[:200]})
+    if not (ok and ("copied" in (o or "") or "exists" in (o or ""))):
+        return {"ok": False, "msg": "准备 QtCarServer 副本失败", "steps": steps}
+
+    # 2) 停服务再改副本（进程映射着 → dd 会 ETXTBSY）
+    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % SVC, timeout=30)
+
+    def _resume():
+        """任何提前退出都要把刚停掉的服务拉回来，不管 do_restart。"""
+        ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; echo up" % (SVC, SVC), timeout=60)
+
+    # 3) 按符号名定位（不写死偏移）
+    loc, lerr = _hl_locate(PATCHED)
+    if loc is None:
+        _resume()
+        steps.append({"step": "定位 headlightTimerTick（按符号名）", "ok": False, "detail": lerr})
+        return {"ok": False, "msg": "定位 headlightTimerTick 失败：" + lerr, "steps": steps}
+    steps.append({"step": "定位 headlightTimerTick（按符号名）", "ok": True,
+                  "detail": "0x%X，函数 %d B，入口 %s" % (loc["off"], loc["size"], loc["old3"])})
+
+    # 4) 核对入口原字节：只认「原厂 41 57 41」或「已打过 31 c0 c3」
+    if loc["old3"] not in (HEADLIGHT_OLD, HEADLIGHT_NEW):
+        _resume()
+        steps.append({"step": "核对入口原字节", "ok": False,
+                      "detail": "入口是 %s，既不是 %s（push r15; push r14）也不是 %s（已打）—— 固件换了？"
+                                % (loc["old3"], HEADLIGHT_OLD, HEADLIGHT_NEW)})
+        return {"ok": False, "msg": "headlightTimerTick 入口不是预期（先别硬套，确认新入口指令序列）",
+                "steps": steps}
+    steps.append({"step": "核对入口原字节", "ok": True,
+                  "detail": "%s（%s）" % (loc["old3"],
+                                        "本包已打" if loc["old3"] == HEADLIGHT_NEW else "原厂 push r15/r14")})
+
+    # 5) 写 3 字节 + 回读（幂等：已打过也照写）
+    okw, ow, ew = ssh_ok(hexdd_at(PATCHED, loc["off"], HEADLIGHT_NEW), timeout=40)
+    got = ""
+    if okw:
+        _ok, og, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'"
+                            % (loc["off"], PATCHED), timeout=30)
+        got = (og or "").strip().lower()
+    steps.append({"step": "写入入口短路字节（%s → %s）" % (HEADLIGHT_OLD, HEADLIGHT_NEW),
+                  "ok": okw and got == HEADLIGHT_NEW,
+                  "detail": "回读 %s" % (got or (ew or ow or "").strip()[:120])})
+    if not (okw and got == HEADLIGHT_NEW):
+        _resume()
+        return {"ok": False, "msg": "写入口字节失败", "steps": steps}
+
+    # 6) bind-mount（A 区 / 能力全放开 已挂着时就是这份副本，跳过不叠层）
+    ok, o, e = ssh_ok(
+        "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then echo mounted; "
+        "else mount --bind %s %s && mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null "
+        "&& awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; fi"
+        % (BINPATH, PATCHED, BINPATH, BINPATH, BINPATH), timeout=60)
+    steps.append({"step": "bind-mount QtCarServer", "ok": ok and "mounted" in (o or ""),
+                  "detail": (o or e).strip()})
+    if not (ok and "mounted" in (o or "")):
+        _resume()
+        return {"ok": False, "msg": "bind-mount 失败（xpin 未关闭或文件系统只读）", "steps": steps}
+
+    # 7) 记下入口偏移（status 回读字节用；重启后 /var 会丢，不影响补丁本身）
+    ssh_ok("mkdir -p /var/car-menu; printf '%%s' '%d' > %s; echo ok" % (loc["off"], NOFLASH_OFF),
+           timeout=30)
+
+    # 8) 重启服务（已映射旧映像的进程不重启不生效）
+    if do_restart:
+        ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 8; "
+                          "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC), timeout=90)
+        steps.append({"step": "重启 QtCarServer", "ok": ok, "detail": (o or e).strip()})
+    else:
+        _resume()
+
+    bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("noflash", True)
+    return {"ok": not bad,
+            "msg": "开摄像头不再闪灯（只短路口 headlightTimerTick，视频/音频与其它灯光逻辑原厂未动）"
+                   if not bad else "有步骤失败：%s" % ", ".join(s["step"] for s in bad),
+            "steps": steps}
+
+
+def revert_noflash():
+    """回滚不闪灯：入口 3 字节写回 41 57 41；没别的补丁在用这份副本就卸挂载 + 删副本。"""
+    if not tunnel_up():
+        return {"ok": False, "msg": "SSH 隧道未连通"}
+    steps = []
+
+    ok, o, _ = ssh_ok("test -f %s && echo ok" % PATCHED, timeout=20)
+    if not (ok and "ok" in (o or "")):
+        note_state("noflash", False)
+        steps.append({"step": "还原 headlightTimerTick 入口", "ok": True, "detail": "无补丁副本，跳过"})
+        return {"ok": True, "steps": steps, "msg": "没有不闪灯补丁副本，无需回滚"}
+
+    loc, lerr = _hl_locate(PATCHED)
+    if loc is None:
+        return {"ok": False, "msg": "定位 headlightTimerTick 失败：" + lerr, "steps": steps}
+    steps.append({"step": "定位 headlightTimerTick（按符号名）", "ok": True,
+                  "detail": "0x%X，入口 %s" % (loc["off"], loc["old3"])})
+
+    stopped = False
+    if loc["old3"] == HEADLIGHT_NEW:
+        ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % SVC, timeout=30)
+        stopped = True
+        okw, ow, ew = ssh_ok(hexdd_at(PATCHED, loc["off"], HEADLIGHT_OLD), timeout=40)
+        got = ""
+        if okw:
+            _ok, og, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'"
+                                % (loc["off"], PATCHED), timeout=30)
+            got = (og or "").strip().lower()
+        steps.append({"step": "还原入口原字节（%s → %s）" % (HEADLIGHT_NEW, HEADLIGHT_OLD),
+                      "ok": okw and got == HEADLIGHT_OLD,
+                      "detail": "回读 %s" % (got or (ew or ow or "").strip()[:120])})
+        if not (okw and got == HEADLIGHT_OLD):
+            if stopped:
+                ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null; echo up" % (SVC, SVC),
+                       timeout=60)
+            return {"ok": False, "msg": "还原入口字节失败", "steps": steps}
+    else:
+        steps.append({"step": "还原入口原字节", "ok": True, "detail": "入口已是原厂字节，无需还原"})
+
+    # 副本还有人在用（A 区 / 能力全放开）→ 只还原字节，不卸挂载不删副本
+    if _is_mounted(BINPATH) and _qtc_shared_other_active():
+        steps.append({"step": "保留 QtCarServer 共享副本", "ok": True,
+                      "detail": "A 区 / 能力全放开 仍在使用这份副本与挂载"})
+    else:
+        if not stopped:
+            ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % SVC, timeout=30)
+            stopped = True
+        if _is_mounted(BINPATH):
+            uok, udet = _umount_all(BINPATH)
+            steps.append({"step": "卸载 QtCarServer bind-mount", "ok": uok, "detail": udet})
+        ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (PATCHED, NOFLASH_OFF), timeout=60)
+        steps.append({"step": "清理 QtCarServer 副本", "ok": ok, "detail": (o or e).strip()})
+
+    ok, o, e = ssh_ok("sv restart %s 2>/dev/null || sv start %s 2>/dev/null; sleep 6; "
+                      "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC), timeout=90)
+    steps.append({"step": "重启 QtCarServer", "ok": ok, "detail": (o or e).strip()})
+
+    bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("noflash", False)
+    return {"ok": not bad, "steps": steps,
+            "msg": "已回滚不闪灯" if not bad else "回滚有未完成步骤：%s" % ", ".join(s["step"] for s in bad)}
+
+
+def _noflash_ready():
+    """「开摄像头不闪灯」是否生效：QtCarServer 副本已挂载 且 headlightTimerTick 入口 == 31 c0 c3。
+
+    偏移读 /var/car-menu/noflash.off（apply 时记下）。没这个文件就不认（免得每次刷新状态
+    都在 25 MB 的副本上重跑一遍符号定位）；重启后 /var 丢、挂载也没了，本就是 False。
+    """
+    if not _is_mounted(BINPATH):
+        return False
+    ok, o, _ = ssh_ok("test -f %s && echo ok" % PATCHED, timeout=20)
+    if not (ok and "ok" in (o or "")):
+        return False
+    ok, o, _ = ssh_ok("cat %s 2>/dev/null" % NOFLASH_OFF, timeout=20)
+    s = (o or "").strip()
+    if not s.isdigit():
+        return False
+    off = int(s)
+    ok, o, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'" % (off, PATCHED),
+                      timeout=30)
+    return (o or "").strip().lower() == HEADLIGHT_NEW
 
 
 def _is_mounted(target):
@@ -807,9 +1426,10 @@ def status():
         "echo \"hlmount=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "echo \"hlrun=$(sv status %s 2>/dev/null | head -1)\";"
         "echo \"camdv=$(lv %s 2>/dev/null || echo NA)\";"
+        "echo \"vapim=$(awk '$2==\"%s\"{print \"yes\"}' /proc/mounts)\";"
         "sdv 2>/dev/null | grep -E 'CamViewerServiceEnabled' || true;"
         "echo '__END__'"
-    ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV)
+    ) % (XPIN, BINPATH, PATCHED, BINPATH, FLAG, SVC, HERMES_RUN, HERMES_SVC, CAM_DV, VAPI_LIB)
 
     ok, o, e = ssh_ok(cmd, timeout=40)
     if not ok or "__BEGIN__" not in o:
@@ -825,7 +1445,7 @@ def status():
         if "=" in line:
             k, _, v = line.partition("=")
             d[k.strip()] = v.strip()
-    flags["xpin_off"] = d.get("xpin") == "0"
+    flags["xpin_off"] = d.get("xpin") in ("0", "NA")   # NA = 无 xpin 模块（fsd-cn），等同已关
     flags["bind_mounted"] = bool(d.get("mounted"))
     flags["flag_file"] = d.get("flag") == "yes"
     flags["patched_bin"] = bool(d.get("patched"))
@@ -846,6 +1466,13 @@ def status():
     flags["live_cam_dv"] = cam == "true"
     flags["live_ready"] = flags["live_gated_off"] and flags["live_cam_dv"]
 
+    # 摄像头能力全放开：三库副本都挂载（VAPI 只有「能力全放开」才会挂 → 用它当判据）
+    flags["webcam_full_ready"] = (flags.get("bind_mounted") and flags.get("gui_mounted")
+                                  and (d.get("vapim") == "yes"))
+
+    # 开摄像头不闪灯：QtCarServer 副本 headlightTimerTick 入口 3 字节 == 31 c0 c3 且已挂上
+    flags["noflash_ready"] = _noflash_ready()
+
     missing = []
     if d.get("bin") in (None, "", "0"):
         missing.append("找不到 %s（这台车机可能不是 Ryzen MCU3）" % BINPATH)
@@ -859,42 +1486,26 @@ def status():
 def apply(patches=None, do_restart=True):
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通"}
-    patches = list(patches or DEFAULT_PATCHES)
-
     steps = []
 
-    # 0) 实时画面能力：QtCarServer 的 hasWebcamFeature 恒 true（上报 webcam_supported）
-    #    按符号名动态定位（不写死偏移，换固件也能用）；找不到只是警告，不挡主流程。
-    web = None
-    loc = _gui_locate([("webcam", SYM_BIN_WEBCAM)], path=BINPATH)
-    if loc.get("ok"):
-        w = loc["webcam"]
-        got_ok, got_o, _ = ssh_ok(
-            "od -An -v -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n'"
-            % (w["off"], len(w["old"]) // 2, BINPATH), timeout=30)
-        got = (got_o or "").strip().lower()
-        if got == GUI_ENTRY_NEW:
-            steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
-                          "detail": "@0x%X 已是恒 true（跳过）" % w["off"]})
-        elif got == w["old"]:
-            web = {"id": 7, "what": "hasWebcamFeature 入口（实时画面能力上报）",
-                   "offset": w["off"], "old": w["old"], "new": GUI_ENTRY_NEW}
-            patches.append(web)
-            steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
-                          "detail": "@0x%X（%s → %s）" % (w["off"], w["old"], GUI_ENTRY_NEW)})
-        else:
-            steps.append({"step": "定位 hasWebcamFeature 入口", "ok": False,
-                          "detail": "字节不符：实得 %s（期望 %s）—— 跳过 webcam 能力补丁"
-                                    % (got, w["old"])})
+    # 0) 按符号名定位 QtCarServer 三处（不再用写死的偏移：偏移随固件变，写死会打错函数，
+    #    而旧「回读校验」只核对写入、不会发现打错位置 → 假绿）。
+    if patches is None:
+        patches, lerr = _locate_qcs_patches()
+        if patches is None:
+            return {"ok": False, "msg": "定位 QtCarServer 补丁点失败：" + lerr, "steps": steps}
+        steps.append({"step": "定位 QtCarServer 三处入口（按符号名）", "ok": True,
+                      "detail": " / ".join("%s@0x%X" % (p["what"], p["offset"]) for p in patches)})
     else:
-        steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
-                      "detail": "找不到符号，跳过 webcam 能力补丁：%s" % loc.get("msg", "")})
+        patches = list(patches)
+        steps.append({"step": "使用自定义补丁表", "ok": True, "detail": "%d 处" % len(patches)})
 
-    # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）；
+    #    无 xpin 模块的固件（fsd-cn）跳过即可。
+    ok, det, _skipped = xpin_off()
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": det})
     if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % det, "steps": steps}
 
     # 2) 停服务再复制，避免 "Text file busy"
     ok, o, e = ssh_ok("sv stop %s 2>/dev/null; echo stopped" % SVC, timeout=30)
@@ -928,6 +1539,18 @@ def apply(patches=None, do_restart=True):
                   "detail": "; ".join("#%d %s" % (x["id"], "ok" if x["ok"] else
                                                   "期望%s得%s" % (x["expect"], x["got"]))
                                       for x in checks)})
+
+    # 4b) 共享副本刚被整份 cp 重置过 → 之前打过的「不闪灯」入口短路会丢，按记录补回
+    if _state_flag("noflash"):
+        loc, _lerr = _hl_locate(PATCHED)
+        if loc is not None and loc["old3"] == HEADLIGHT_OLD:
+            ssh_ok(hexdd_at(PATCHED, loc["off"], HEADLIGHT_NEW), timeout=40)
+            _ok, og, _ = ssh_ok("od -An -v -tx1 -j %d -N 3 %s 2>/dev/null | tr -d ' \\n'"
+                                % (loc["off"], PATCHED), timeout=30)
+            gotn = (og or "").strip().lower()
+            checks.append({"id": 7, "expect": HEADLIGHT_NEW, "got": gotn, "ok": gotn == HEADLIGHT_NEW})
+            steps.append({"step": "补回不闪灯入口短路（共享副本被重置）", "ok": gotn == HEADLIGHT_NEW,
+                          "detail": "headlightTimerTick@0x%X → %s" % (loc["off"], gotn or "?")})
 
     # 5) bind-mount（挂之前再确认没有残留层）
     ok, o, e = ssh_ok("mount --bind %s %s && awk '$2==\"%s\"{print \"mounted\"}' /proc/mounts"
@@ -964,9 +1587,10 @@ def apply(patches=None, do_restart=True):
                   "detail": (o or e).strip()})
 
     # 8) 持久开关
-    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; "
-                      "sdv GUI_CamViewerServiceEnabled true; echo sdv_ok", timeout=40)
-    steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-300:]})
+    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true && "
+                      "sdv GUI_CamViewerServiceEnabled true && echo sdv_ok", timeout=40)
+    steps.append({"step": "持久开关（sdv）", "ok": ok and "sdv_ok" in (o or ""),
+                  "detail": (o or e).strip()[-300:]})
 
     # 9) 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + GUI_mobileCameraAccessEnabled
     lsteps, lok = apply_live(do_restart=do_restart)
@@ -978,6 +1602,8 @@ def apply(patches=None, do_restart=True):
                 "steps": steps, "checks": checks}
 
     bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("mcu", True)
     return {"ok": not bad,
             "msg": "已启用。请在手机上完全退出 Tesla App 再重开 → 安全页 → 行车记录仪查看器；"
                    "实时画面需开哨兵模式 + 手机端 LSPosed 模块"
@@ -994,6 +1620,8 @@ def revert():
     # 先还原 GUI 侧（要在删标志文件之前；不然 qtcar 重启后可能又把它删了）
     steps.extend(revert_gui())
     steps.extend(revert_live())
+    # 「不闪灯」跟 A 区 / 能力全放开 共用同一份 QtCarServer 副本，下面整份删掉时它也跟着没了
+    had_noflash = _state_flag("noflash")
 
     # 卸载 QtCarServer 的 bind-mount：先停服务（进程映射着 → EBUSY），再逐层卸 + -l 兜底
     ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % SVC, timeout=30)
@@ -1002,18 +1630,27 @@ def revert():
     steps.append({"step": "卸载 QtCarServer bind-mount", "ok": uok, "detail": udet})
 
     cmds = [
-        ("删除补丁文件", "rm -f %s; echo removed" % PATCHED),
-        ("删除标志文件", "rm -f %s; echo removed" % FLAG),
-        ("恢复 xpin", "echo 1 > %s; cat %s" % (XPIN, XPIN)),
+        ("删除补丁文件", "rm -f %s %s; echo removed" % (PATCHED, NOFLASH_OFF)),
+        ("删除标志文件", "rm -f %s %s; echo removed" % (FLAG, FLAG_PHOTO)),
+        ("恢复 xpin", None),  # 用 xpin_on()：无模块时跳过
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
                    "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
         ("还原配置开关", "sdv FEATURE_CamViewerServiceEnabled false; "
-                    "sdv GUI_CamViewerServiceEnabled false; echo done"),
+                    "sdv GUI_CamViewerServiceEnabled false; echo done"),  # 还原走 best-effort，不因缺失失败
     ]
     for name, c in cmds:
+        if c is None:
+            okx, detx = xpin_on()
+            steps.append({"step": name, "ok": okx, "detail": detx[-300:]})
+            continue
         ok, o, e = ssh_ok(c, timeout=60)
         steps.append({"step": name, "ok": ok, "detail": (o or e).strip()[-300:]})
     bad = [s for s in steps if not s["ok"]]
+    if not bad:
+        note_state("mcu", False)
+        note_state("live", False)
+        if had_noflash:
+            note_state("noflash", False)   # 副本已被整份删掉，记录一起清
     return {"ok": not bad,
             "msg": "已回滚，车机恢复原版 QtCarServer / libQtCarGUI" if not bad
                    else "回滚有未完成步骤：%s" % ", ".join(s["step"] for s in bad),
@@ -1068,6 +1705,10 @@ def main():
     ap.add_argument("--revert", action="store_true")
     ap.add_argument("--live", action="store_true", help="只做实时画面（hermes-livestream + 摄像头 DV）")
     ap.add_argument("--live-revert", action="store_true", help="回滚实时画面")
+    ap.add_argument("--webcam-full", action="store_true", help="摄像头全能力放开（三库，按符号名）")
+    ap.add_argument("--webcam-full-revert", action="store_true", help="回滚摄像头全放开")
+    ap.add_argument("--noflash", action="store_true", help="开摄像头不闪灯（短路 headlightTimerTick）")
+    ap.add_argument("--noflash-revert", action="store_true", help="回滚不闪灯")
     ap.add_argument("--no-restart", action="store_true")
     ap.add_argument("--locate", action="store_true", help="拉取车机二进制并定位偏移")
     ap.add_argument("--bin", help="已在本地的 QtCarServer 路径")
@@ -1083,6 +1724,14 @@ def main():
                      else "实时画面有步骤失败：%s" % ", ".join(s["step"] for s in st if not s["ok"])})
     elif a.live_revert:
         emit({"ok": True, "steps": revert_live(), "msg": "已回滚实时画面"})
+    elif a.webcam_full:
+        emit(apply_webcam_full(do_restart=not a.no_restart))
+    elif a.webcam_full_revert:
+        emit(revert_webcam_full())
+    elif a.noflash:
+        emit(apply_noflash(do_restart=not a.no_restart))
+    elif a.noflash_revert:
+        emit(revert_noflash())
     elif a.revert:
         emit(revert())
     elif a.locate:
@@ -1098,7 +1747,7 @@ def main():
             r["local_bin"] = pr["path"]
             emit(r)
     elif a.apply:
-        patches = json.loads(a.patches) if a.patches else DEFAULT_PATCHES
+        patches = json.loads(a.patches) if a.patches else None
         emit(apply(patches, do_restart=not a.no_restart))
     else:
         emit({"ok": False, "msg": "需要 --status / --apply / --revert / --locate 之一"})

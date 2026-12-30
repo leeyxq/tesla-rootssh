@@ -33,8 +33,11 @@ internal static class PageMcu
 
         // ═══════════════ A. 哨兵回放 ═══════════════
         var ga = MakeGroup("A. 行车记录仪远程回放（QtCarServer）", ref y); Add(ga);
-        var pa = new Panel { Location = new Point(8, 20), Width = 1060, Height = 300 };
+        var pa = new Panel { Location = new Point(8, 20), Width = 1060, Height = 330 };
         ga.Controls.Add(pa);
+        // 多了一行「不闪灯」按钮 → 按内容撑开（MakeGroup 固定 330 高会截掉输出框）
+        ga.Height = 20 + pa.Height + 12;
+        y += (ga.Height - 330);
 
         var subA = Ui.Sub1("原理：QtCarServer 与 libQtCarGUI 里各有一份 hasMobileDashcamViewer / "
                          + "mobileDashcamViewerEnabled，硬编码「CN → false」；patch 七处字节并绕过 xpin。"
@@ -48,17 +51,29 @@ internal static class PageMcu
         var chipFlag = Chip("标志文件", 350, 26); pa.Controls.Add(chipFlag);
         var chipGui = Chip("GUI 守卫", 450, 26); pa.Controls.Add(chipGui);
         var chipLive = Chip("实时哨兵", 540, 26); pa.Controls.Add(chipLive);
+        var chipNf = Chip("不闪灯", 630, 26); pa.Controls.Add(chipNf);
+        var chipWf = Chip("能力全放开", 710, 26); pa.Controls.Add(chipWf);
+        var liveInfo = Ui.Sub1(""); liveInfo.Location = new Point(820, 30); pa.Controls.Add(liveInfo);
         var bLive = Ui.Btn("实时哨兵", 90); bLive.Location = new Point(500, 66); pa.Controls.Add(bLive);
         var bLiveRevert = Ui.Btn("回滚实时", 90); bLiveRevert.Location = new Point(596, 66); pa.Controls.Add(bLiveRevert);
+        var bWf = Ui.Primary("能力全放开", 100); bWf.Location = new Point(700, 66); pa.Controls.Add(bWf);
+        var bWfRevert = Ui.Btn("回滚全放开", 100); bWfRevert.Location = new Point(808, 66); pa.Controls.Add(bWfRevert);
 
         var bStatus = Ui.Btn("读取现状", 100); bStatus.Location = new Point(0, 66); pa.Controls.Add(bStatus);
         var bApply = Ui.Primary("一键启用", 100); bApply.Location = new Point(108, 66); pa.Controls.Add(bApply);
         var bRevert = Ui.Btn("回滚", 80); bRevert.Location = new Point(216, 66); pa.Controls.Add(bRevert);
         var bLocate = Ui.Btn("定位偏移（换固件后用）", 190); bLocate.Location = new Point(304, 66); pa.Controls.Add(bLocate);
-        var spin = Spin(700, 74); pa.Controls.Add(spin);
 
-        var locateBox = OutBox(new Point(0, 108), 1044, 78, false); pa.Controls.Add(locateBox);
-        var output = OutBox(new Point(0, 194), 1044, 90, true); pa.Controls.Add(output);
+        // 第二行：不闪灯（headlightTimerTick 入口短路，跟 A 区 / 能力全放开共用 QtCarServer 副本）
+        var bNf = Ui.Btn("不闪灯", 90); bNf.Location = new Point(0, 100); pa.Controls.Add(bNf);
+        var bNfRevert = Ui.Btn("回滚不闪灯", 100); bNfRevert.Location = new Point(96, 100); pa.Controls.Add(bNfRevert);
+        var nfHint = Ui.Sub1("headlightTimerTick 入口 3 字节换 31 c0 c3（xor eax,eax; ret，按符号名定位）——"
+                           + "只关开摄像头那一下的闪灯；接近灯 / 回家照明 / 远光 / 转向灯原厂不动。");
+        nfHint.Location = new Point(300, 106); nfHint.MaximumSize = new Size(740, 0); pa.Controls.Add(nfHint);
+        var spin = Spin(202, 108); pa.Controls.Add(spin);
+
+        var locateBox = OutBox(new Point(0, 138), 1044, 78, false); pa.Controls.Add(locateBox);
+        var output = OutBox(new Point(0, 224), 1044, 90, true); pa.Controls.Add(output);
 
         // ═══════════════ B. 库补丁组 ═══════════════
         var gb = MakeGroup("B. 库补丁组（GUI / VAPI / Utils + 服务桩）", ref y); Add(gb);
@@ -163,6 +178,42 @@ internal static class PageMcu
 
         var srOut = OutBox(new Point(0, 120), 1044, 120, true); pc.Controls.Add(srOut);
 
+        // ═══════════════ D. EAP 无模块（sdv 开关法） ═══════════════
+        var gd = MakeGroup("D. EAP 无模块（sdv 开关法）", ref y); Add(gd);
+        var pd = new Panel { Location = new Point(8, 20), Width = 1060, Height = 240 };
+        gd.Controls.Add(pd);
+
+        var subD = Ui.Sub1("原理：不碰证书/.so，只把 VAPI_autopilot 写 Enhanced 并保持一组 EAP FEATURE_* 开关；"
+                         + "常驻 keepalive 每 5 秒核对写回（网关上报会回落 Basic），开机自启挂在 /home/tesla/fixip.sh 末尾。"
+                         + "刻意不碰 FSD 专属开关（实测会 DAS_autopilotState=Unavailable）。");
+        subD.Location = new Point(0, 0); subD.MaximumSize = new Size(1040, 0); pd.Controls.Add(subD);
+
+        var dKa = Chip("keepalive 运行中", 0, 40); pd.Controls.Add(dKa);
+        var dVapi = Chip("VAPI Enhanced", 150, 40); pd.Controls.Add(dVapi);
+        var dHook = Chip("开机自启", 290, 40); pd.Controls.Add(dHook);
+        var dSummon = Chip("召唤就绪", 390, 40); pd.Controls.Add(dSummon);
+        var dAutopark = Chip("自动泊车", 500, 40); pd.Controls.Add(dAutopark);
+
+        var bEapRefresh = Ui.Btn("读取现状", 100); bEapRefresh.Location = new Point(0, 78); pd.Controls.Add(bEapRefresh);
+        var bEapApply = Ui.Primary("启用 EAP", 110); bEapApply.Location = new Point(108, 78); pd.Controls.Add(bEapApply);
+        var bEapRevert = Ui.Btn("停用并还原", 110); bEapRevert.Location = new Point(226, 78); pd.Controls.Add(bEapRevert);
+        var eSpin = Spin(346, 86); pd.Controls.Add(eSpin);
+        var eapOut = OutBox(new Point(0, 120), 1044, 100, true); pd.Controls.Add(eapOut);
+
+        // ═══════════════ E. 车机重启后一键恢复 ═══════════════
+        var ge = MakeGroup("E. 车机重启后一键恢复", ref y); Add(ge);
+        var pe = new Panel { Location = new Point(8, 20), Width = 1060, Height = 210 };
+        ge.Controls.Add(pe);
+
+        var subE = Ui.Sub1("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：本页每次启用都会记进 "
+                         + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。");
+        subE.Location = new Point(0, 0); subE.MaximumSize = new Size(1040, 0); pe.Controls.Add(subE);
+
+        var bRestoreStat = Ui.Btn("查看记录", 100); bRestoreStat.Location = new Point(0, 48); pe.Controls.Add(bRestoreStat);
+        var bRestore = Ui.Primary("一键恢复已装补丁", 170); bRestore.Location = new Point(108, 48); pe.Controls.Add(bRestore);
+        var rSpin = Spin(290, 56); pe.Controls.Add(rSpin);
+        var restoreOut = OutBox(new Point(0, 88), 1044, 110, true); pe.Controls.Add(restoreOut);
+
         // ═══════════════ 底部说明 ═══════════════
         y += 8;
         var note = Ui.Sub1("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
@@ -180,17 +231,70 @@ internal static class PageMcu
 
         static void Show(TextBox tb, string s) => tb.Text = s.Replace("\r\n", "\n").Replace("\n", "\r\n");
 
-        var bsA = new[] { bStatus, bApply, bRevert, bLocate };
+        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bWf, bWfRevert, bLive, bLiveRevert, bNf, bNfRevert };
         var bsB = new[] { bCgStatus };
         var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
+        var bsD = new[] { bEapRefresh, bEapApply, bEapRevert };
+        var bsE = new[] { bRestoreStat, bRestore };
+
+        // ── D. EAP
+        async Task RunEap(string arg, string busyText)
+        {
+            SetBusy(bsD, eSpin, true);
+            Show(eapOut, busyText);
+            var (rc, o) = await Task.Run(() => Backend.RunPython("eap_mod.py", arg));
+            Show(eapOut, Friendly(o));
+            if (arg == "--status")
+            {
+                var fl = Flags(o);
+                if (fl != null)
+                {
+                    ChipSet(dKa, "keepalive 运行中", fl.GetValueOrDefault("eap_running"));
+                    ChipSet(dVapi, "VAPI Enhanced", fl.GetValueOrDefault("eap_enhanced"));
+                    ChipSet(dHook, "开机自启", fl.GetValueOrDefault("eap_hook"));
+                    ChipSet(dSummon, "召唤就绪", fl.GetValueOrDefault("eap_summon"));
+                    ChipSet(dAutopark, "自动泊车", fl.GetValueOrDefault("eap_autopark"));
+                }
+            }
+            SetBusy(bsD, eSpin, false);
+        }
+
+        bEapRefresh.Click += async (s, e) => await RunEap("--status", "正在读取 EAP 状态…");
+        bEapApply.Click += async (s, e) => { await RunEap("--apply", "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…"); await RunEap("--status", "刷新状态…"); };
+        bEapRevert.Click += async (s, e) =>
+        {
+            if (MessageBox.Show("确认停用 EAP keepalive 并还原原始开关值？", "回滚确认",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            await RunEap("--revert", "正在停用并还原…");
+            await RunEap("--status", "刷新状态…");
+        };
+
+        // ── E. 一键恢复
+        async Task RunRestore(string arg, string busyText)
+        {
+            SetBusy(bsE, rSpin, true);
+            Show(restoreOut, busyText);
+            var (rc, o) = await Task.Run(() => Backend.RunPython("restore.py", arg));
+            Show(restoreOut, arg == "--status" ? RestoreText(o) : Friendly(o));
+            SetBusy(bsE, rSpin, false);
+        }
+
+        bRestoreStat.Click += async (s, e) => await RunRestore("--status", "正在读取已安装记录…");
+        bRestore.Click += async (s, e) =>
+        {
+            await RunRestore("--restore", "正在按记录重放已装补丁（bind-mount / 库补丁 / SR / EAP）…");
+            await RunA("--status", "刷新状态…");
+        };
 
         // ── A
-        async void RunA(string arg, string busyText)
+        async Task RunA(string arg, string busyText, string? keepPrev = null)
         {
             SetBusy(bsA, spin, true);
             Show(output, busyText);
             var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg));
             Show(output, rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o));
+            if (arg == "--status" && keepPrev != null)
+                Show(output, keepPrev.TrimEnd() + "\r\n\r\n──── 状态 ────\r\n" + output.Text);
             if (arg == "--status")
             {
                 var flags = Flags(o);
@@ -202,21 +306,60 @@ internal static class PageMcu
                     ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
                     ChipSet(chipGui, "GUI 守卫", flags.GetValueOrDefault("gui_guarded"));
                     ChipSet(chipLive, "实时哨兵", flags.GetValueOrDefault("live_ready"));
+                    ChipSet(chipWf, "能力全放开", flags.GetValueOrDefault("webcam_full_ready"));
+                    ChipSet(chipNf, "不闪灯", flags.GetValueOrDefault("noflash_ready"));
+
+                    // 实时哨兵未就绪时，直接标出是哪一半没满足（run 未去门控挂载 / 摄像头开关没打开）
+                    bool gated = flags.GetValueOrDefault("live_gated_off");
+                    bool cam = flags.GetValueOrDefault("live_cam_dv");
+                    bool ready = flags.GetValueOrDefault("live_ready");
+                    if (ready)
+                    {
+                        liveInfo.Text = "";
+                    }
+                    else
+                    {
+                        liveInfo.Text = $"run 挂载:{(gated ? "是" : "否")}  摄像头开关:{(cam ? "是" : "否")}";
+                        liveInfo.ForeColor = Color.FromArgb(230, 160, 60);
+                        Show(output, output.Text + "\r\n\r\n实时哨兵未就绪：" + (gated
+                            ? "hermes-livestream run 已挂载，但 GUI_mobileCameraAccessEnabled 没读到 true，重试点「实时哨兵」。"
+                            : "hermes-livestream run 还没去门控挂载 —— 点「实时哨兵」或「一键启用」（成功后会自动刷新状态）。"));
+                    }
                 }
             }
             SetBusy(bsA, spin, false);
         }
 
-        bStatus.Click += (s, e) => RunA("--status", "正在读取车机状态…");
-        bApply.Click += (s, e) => RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…");
-        bRevert.Click += (s, e) =>
+        bStatus.Click += async (s, e) => await RunA("--status", "正在读取车机状态…");
+        bApply.Click += async (s, e) => { await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚哨兵回放？将还原 GUI 补丁、卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            RunA("--revert", "正在回滚…");
+            await RunA("--revert", "正在回滚…");
+            var prev = output.Text;
+            await RunA("--status", "刷新状态…", prev);
         };
-        bLive.Click += (s, e) => RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…");
-        bLiveRevert.Click += (s, e) => RunA("--live-revert", "正在回滚实时画面…");
+        bLive.Click += async (s, e) => { await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bLiveRevert.Click += async (s, e) => { await RunA("--live-revert", "正在回滚实时画面…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bWf.Click += async (s, e) => { await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bWfRevert.Click += async (s, e) =>
+        {
+            if (MessageBox.Show("确认回滚「能力全放开」？将卸载三库挂载、删副本、恢复 xpin 并重启原版。",
+                    "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            await RunA("--webcam-full-revert", "正在回滚全放开…");
+            var prev2 = output.Text;
+            await RunA("--status", "刷新状态…", prev2);
+        };
+        bNf.Click += async (s, e) => { await RunA("--noflash", "正在短路 headlightTimerTick 入口并重启 QtCarServer…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bNfRevert.Click += async (s, e) =>
+        {
+            if (MessageBox.Show("确认回滚「不闪灯」？将把 headlightTimerTick 入口还原成原厂字节（A 区 / 能力全放开 还在用时保留副本）。",
+                    "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+            await RunA("--noflash-revert", "正在回滚不闪灯…");
+            var prev = output.Text;
+            await RunA("--status", "刷新状态…", prev);
+        };
         bLocate.Click += async (s, e) =>
         {
             SetBusy(bsA, spin, true);
@@ -492,6 +635,40 @@ internal static class PageMcu
             return s == "" ? "（未返回内容）" : s;
         }
         catch { return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw; }
+    }
+
+    private static string RestoreText(string raw)
+    {
+        int i = raw.IndexOf('{');
+        if (i < 0) return raw;
+        try
+        {
+            using var doc = JsonDocument.Parse(raw.Substring(i));
+            var r = doc.RootElement;
+            if (!r.TryGetProperty("state", out var st) || st.ValueKind != JsonValueKind.Object)
+                return Friendly(raw);
+            var sb = new System.Text.StringBuilder();
+            bool mcu = st.TryGetProperty("mcu", out var v1) && v1.ValueKind == JsonValueKind.True;
+            bool wf = st.TryGetProperty("webcam_full", out var v2) && v2.ValueKind == JsonValueKind.True;
+            bool live = st.TryGetProperty("live", out var v3) && v3.ValueKind == JsonValueKind.True;
+            bool eap = st.TryGetProperty("eap", out var v4) && v4.ValueKind == JsonValueKind.True;
+            bool nf = st.TryGetProperty("noflash", out var v5) && v5.ValueKind == JsonValueKind.True;
+            sb.Append("哨兵回放：").Append(mcu ? "已记录" : "—");
+            sb.Append("   能力全放开：").Append(wf ? "已记录" : "—");
+            sb.Append("   不闪灯：").Append(nf ? "已记录" : "—");
+            sb.Append("   实时哨兵：").Append(live ? "已记录" : "—");
+            sb.Append("   EAP：").Append(eap ? "已记录" : "—").AppendLine();
+            if (st.TryGetProperty("groups", out var g) && g.ValueKind == JsonValueKind.Array)
+            {
+                var gs = new List<string>();
+                foreach (var x in g.EnumerateArray()) gs.Add(x.GetString() ?? "");
+                sb.Append("库补丁组：").AppendLine(gs.Count == 0 ? "（无）" : string.Join(", ", gs));
+            }
+            int sr = st.TryGetProperty("sr", out var sv) && sv.ValueKind == JsonValueKind.Number ? sv.GetInt32() : 0;
+            sb.Append("SR 增强：").Append(sr > 0 ? "门限 ≥ " + sr + " 条" : "未记录");
+            return sb.ToString();
+        }
+        catch { return Friendly(raw); }
     }
 
     private static string LocateText(string raw)

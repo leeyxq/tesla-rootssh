@@ -203,7 +203,10 @@ def _junc_check_region(buf):
 def build_lib(stock, side=2):
     """原版 libApVizGodot → SR 增强后的字节（side=0 不含路口鸟瞰）。返回 (bytes, log)。"""
     if sha(stock) != ORIG_LIB:
-        raise ValueError("原版库哈希不符（需要 2026.26.200.11）：%s" % sha(stock)[:16])
+        raise ValueError(
+            "原版库哈希不符：本机 %s，SR 增强只支持 2026.26.200.11 非 fsd-cn 构建"
+            "（要求 %s…）。fsd-cn 构建的库/资源包布局不同，需要另行适配（见 issue #9）。"
+            % (sha(stock)[:16], ORIG_LIB[:16]))
     lo, hi = LSD.JUNC_LO, LSD.JUNC_HI   # 上游是对字节数组切片：这是文件偏移，不减 0x1000
     if not _junc_check_region(stock[lo:hi]):
         raise ValueError("原版相机区哈希不符（固件版本不对？）：%s" % sha(stock[lo:hi])[:16])
@@ -321,7 +324,10 @@ def _zip_transform(name, raw):
 def build_zip(stock):
     """原版 ap_visualization.zip → 改 shader + 三套配色。返回 (bytes, log)。纯本地。"""
     if sha(stock) != ORIG_ZIP:
-        raise ValueError("原版 zip 哈希不符（需要 2026.26.200.11）：%s" % sha(stock)[:16])
+        raise ValueError(
+            "原版 zip 哈希不符：本机 %s，SR 增强只支持 2026.26.200.11 非 fsd-cn 构建"
+            "（要求 %s…）。fsd-cn 构建的资源包布局不同，需要另行适配（见 issue #9）。"
+            % (sha(stock)[:16], ORIG_ZIP[:16]))
     z = zipfile.ZipFile(io.BytesIO(stock))
     test = bytearray(stock)
     pos = z.start_dir
@@ -667,8 +673,9 @@ def apply(do_restart=True, side=2):
     step("清旧挂载", True, "剩余层 %d" % nl2)
     if hl != ORIG_LIB or hz != ORIG_ZIP:
         step("核对原版哈希", False, "lib %s / zip %s" % (hl[:16], hz[:16]))
-        return _fail(steps, "清完挂载后文件不是原版哈希（lib %s / zip %s）—— 车机上已被改过，"
-                            "先手工核对，本工具不会盲改" % (hl[:16], hz[:16]))
+        return _fail(steps, "清完挂载后文件哈希与支持的原版不一致（lib %s / zip %s，要求 lib %s / zip %s）。"
+                            "若这是 fsd-cn 等其它构建，则 SR 增强暂不支持该构建；本工具不会盲改。"
+                            % (hl[:16], hz[:16], ORIG_LIB[:16], ORIG_ZIP[:16]))
     step("核对原版哈希", True, "lib / zip 都是原版")
 
     # 清层后重读尺寸：清层前看到的是被挂载覆盖后的尺寸（上一次已打过补丁的 2,627,856），
@@ -795,6 +802,12 @@ def apply(do_restart=True, side=2):
         {"id": 2, "expect": cz_sha[:16], "got": hz2[:16], "ok": hz2 == cz_sha},
     ]
     good = bool(kc_ok) and all(x["ok"] for x in checks) and hl2 != ORIG_LIB
+    if good:
+        try:
+            import trs_state
+            trs_state.set_sr(int(side) or 0)
+        except Exception:
+            pass
     return {"ok": good,
             "msg": "已启用 SR 显示增强（车机重启后挂载失效，需回本页重跑）" if good
                    else "挂载后校验不一致，请看明细",
@@ -835,10 +848,17 @@ def revert():
         {"id": 1, "expect": ORIG_LIB[:16], "got": sh1[:16], "ok": sh1 == ORIG_LIB},
         {"id": 2, "expect": ORIG_ZIP[:16], "got": sh2[:16], "ok": sh2 == ORIG_ZIP},
     ]
+    if good:
+        try:
+            import trs_state
+            trs_state.set_sr(0)
+        except Exception:
+            pass
     return {"ok": good,
             "msg": "已回到原版 libApVizGodot + ap_visualization" if good
-                   else "已卸载并重启，但文件哈希不是原版（lib %s / zip %s）—— 请手工核对"
-                        % (sh1[:16], sh2[:16]),
+                   else "已卸载并重启，但文件哈希与支持的原版不同（lib %s / zip %s，要求 lib %s / zip %s）"
+                        "—— 若是 fsd-cn 等构建属正常（该构建暂不支持），否则请手工核对"
+                        % (sh1[:16], sh2[:16], ORIG_LIB[:16], ORIG_ZIP[:16]),
             "steps": steps, "checks": checks,
             "note": "apviz 现状：%s" % _svc_status()}
 

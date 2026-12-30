@@ -11,6 +11,7 @@
 """
 import os
 import sys
+import re
 import json
 import csv
 import subprocess
@@ -65,18 +66,29 @@ def load_catalog():
 
 
 def parse_ldvs(text):
-    """ldvs 输出解析：优先 key=value 每行；忽略含空白的噪声行。"""
+    """ldvs 输出解析：兼容两种格式 —— CSV（`Name,Value` 表头 + `key,value` 每行）
+    与旧的 key=value。2026.26.200.11 fsd-cn 构建的 ldvs 输出是 CSV（6036 行），
+    旧实现只认 `=` 会把绝大多数键丢掉、回落到 catalog 默认值。
+    """
     vals = {}
     for line in text.splitlines():
         line = line.strip()
-        if not line or "=" not in line:
+        if not line:
             continue
-        k, _, v = line.partition("=")
-        k = k.strip()
-        v = v.strip()
-        if not k or " " in k:
+        if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
-        vals[k] = v
+        if "," in line:
+            k, _, v = line.partition(",")
+            k, v = k.strip(), v.strip()
+            # key 里有空白/等号 说明这行是值里带逗号的噪声（如带时间戳的），跳过
+            if k and not any(ch.isspace() for ch in k) and "=" not in k:
+                vals[k] = v
+                continue
+        if "=" in line:
+            k, _, v = line.partition("=")
+            k, v = k.strip(), v.strip()
+            if k and not any(ch.isspace() for ch in k):
+                vals[k] = v
     return vals
 
 

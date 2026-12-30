@@ -128,6 +128,15 @@ final class Backend: ObservableObject {
     @Published var srBusy = false
     @Published var srSide = 2          // 路口鸟瞰门限：0 关 / 2 / 3
 
+    // EAP 无模块（eap_mod.py：sdv VAPI_autopilot=2 + keepalive + 开机自启）
+    @Published var eapStatus: [String: Any] = [:]
+    @Published var eapMsg = "点「读取现状」查看 EAP keepalive 状态"
+    @Published var eapBusy = false
+
+    // 车机重启后一键恢复（restore.py）
+    @Published var restoreMsg = "点「查看记录」看已安装补丁记录"
+    @Published var restoreBusy = false
+
     private var agentProc: Process?
     private var revProc: Process?
 
@@ -530,6 +539,84 @@ extension Backend {
         let (_, o) = await pyScript("mcu_mod.py", ["--live-revert"])
         mcuMsg = Backend.mcuFriendly(o)
         await mcuRefresh()
+    }
+
+    /// 摄像头能力全放开（三库按符号名打 10 个 VehicleUtils 能力函数）。
+    func mcuWebcamFull() async {
+        mcuBusy = true; mcuMsg = "正在按符号名放开三库能力函数并重启，约 30~60 秒…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--webcam-full"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    func mcuWebcamFullRevert() async {
+        mcuBusy = true; mcuMsg = "正在回滚摄像头全放开…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--webcam-full-revert"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    /// 开摄像头不闪灯：headlightTimerTick 入口短路（31 c0 c3），只关「开摄像头那一下」的闪灯。
+    func mcuNoflash() async {
+        mcuBusy = true; mcuMsg = "正在关掉开摄像头时的闪灯（短路 headlightTimerTick 入口）…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--noflash"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    func mcuNoflashRevert() async {
+        mcuBusy = true; mcuMsg = "正在回滚不闪灯…"
+        defer { mcuBusy = false }
+        let (_, o) = await pyScript("mcu_mod.py", ["--noflash-revert"])
+        mcuMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+    }
+
+    // MARK: EAP（eap_mod.py）
+    func eapRefresh() async {
+        eapBusy = true; defer { eapBusy = false }
+        let (rc, o) = await pyScript("eap_mod.py", ["--status"])
+        guard rc == 0, let d = o.data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            eapMsg = "读取 EAP 状态失败"; eapStatus = [:]; return
+        }
+        eapStatus = j
+        eapMsg = Backend.mcuFriendly(o)
+    }
+
+    func eapApply() async {
+        eapBusy = true; eapMsg = "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…"
+        defer { eapBusy = false }
+        let (_, o) = await pyScript("eap_mod.py", ["--apply"])
+        eapMsg = Backend.mcuFriendly(o)
+        await eapRefresh()
+    }
+
+    func eapRevert() async {
+        eapBusy = true; eapMsg = "正在停用 EAP keepalive 并还原…"
+        defer { eapBusy = false }
+        let (_, o) = await pyScript("eap_mod.py", ["--revert"])
+        eapMsg = Backend.mcuFriendly(o)
+        await eapRefresh()
+    }
+
+    // MARK: 一键恢复（restore.py）
+    func restoreShow() async {
+        restoreBusy = true; defer { restoreBusy = false }
+        let (_, o) = await pyScript("restore.py", ["--status"])
+        restoreMsg = o.isEmpty ? "（无输出）" : o
+    }
+
+    func restoreRun() async {
+        restoreBusy = true; restoreMsg = "正在按记录重放已装补丁…"
+        defer { restoreBusy = false }
+        let (_, o) = await pyScript("restore.py", ["--restore"])
+        restoreMsg = Backend.mcuFriendly(o)
+        await mcuRefresh()
+        await srRefresh()
     }
 
     /// 拉车机上的 QtCarServer 到本机并重新定位补丁偏移（换固件后用）。
@@ -993,6 +1080,30 @@ struct ConfigView: View {
     }
 }
 
+// onKeyPress 是 macOS 14+ API；低系统（13）上退化为无上下键历史但不影响输入
+struct CmdHistoryKeys: ViewModifier {
+    @Binding var input: String
+    @Binding var hi: Int
+    let history: [String]
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(macOS 14.0, *) {
+            content
+                .onKeyPress(.upArrow) {
+                    if hi < history.count { hi += 1; input = history[hi - 1] }
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    if hi > 1 { hi -= 1; input = history[hi - 1] } else { hi = 0; input = "" }
+                    return .handled
+                }
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - ③ 自定义命令
 struct CmdView: View {
     @ObservedObject var backend: Backend
@@ -1017,14 +1128,7 @@ struct CmdView: View {
                 TextField("输入车机命令，如：cat /proc/version", text: $input)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { send() }
-                    .onKeyPress(.upArrow) {
-                        if hi < backend.cmdHistory.count { hi += 1; input = backend.cmdHistory[hi - 1] }
-                        return .handled
-                    }
-                    .onKeyPress(.downArrow) {
-                        if hi > 1 { hi -= 1; input = backend.cmdHistory[hi - 1] } else { hi = 0; input = "" }
-                        return .handled
-                    }
+                    .modifier(CmdHistoryKeys(input: $input, hi: $hi, history: backend.cmdHistory))
                 Button { send() } label: { Label("发送 (Enter)", systemImage: "paperplane.fill") }
                     .buttonStyle(.borderedProminent)
                     .disabled(input.isEmpty || !backend.tunnelUp)
@@ -1302,6 +1406,9 @@ struct MCUView: View {
                              + "把标志文件删掉（标志文件过一会儿变灰 → App 看不了远程视频）。"
                              + "实时哨兵另去 hermes-livestream 的 is-factory-gated 门控，"
                              + "并把 hasWebcamFeature 置真、GUI_mobileCameraAccessEnabled 置 true。"
+                             + "「不闪灯」：WebcamCommandHandler::headlightTimerTick 入口 3 字节换成 "
+                             + "xor eax,eax; ret（按符号名定位，跟本区共用 QtCarServer 副本）——"
+                             + "只关开摄像头那一下的闪灯，接近灯 / 回家照明 / 远光 / 转向灯原厂不动。"
                              + "（参考 981773252/tesla-cn-live-camera-mod）")
                             .font(.caption).foregroundStyle(.secondary)
 
@@ -1312,6 +1419,8 @@ struct MCUView: View {
                             chip(flags["flag_file"] as? Bool ?? false, "标志文件")
                             chip(flags["gui_guarded"] as? Bool ?? false, "GUI 守卫")
                             chip(flags["live_ready"] as? Bool ?? false, "实时哨兵")
+                            chip(flags["webcam_full_ready"] as? Bool ?? false, "能力全放开")
+                            chip(flags["noflash_ready"] as? Bool ?? false, "不闪灯")
                             Spacer()
                             Button { Task { await backend.mcuRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
@@ -1340,7 +1449,30 @@ struct MCUView: View {
                                 Label("回滚实时", systemImage: "livephoto.slash")
                             }.disabled(backend.mcuBusy || !backend.tunnelUp)
 
+                            Button { Task { await backend.mcuWebcamFull() } } label: {
+                                Label("能力全放开", systemImage: "video.badge.checkmark")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.mcuWebcamFullRevert() } } label: {
+                                Label("回滚全放开", systemImage: "video.badge.ellipsis")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
                             if backend.mcuBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.mcuNoflash() } } label: {
+                                Label("不闪灯", systemImage: "light.beacon.max")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Button { Task { await backend.mcuNoflashRevert() } } label: {
+                                Label("回滚不闪灯", systemImage: "light.beacon.max.fill")
+                            }.disabled(backend.mcuBusy || !backend.tunnelUp)
+
+                            Text("headlightTimerTick 入口 3 字节换 31 c0 c3（xor eax,eax; ret，按符号名定位）——"
+                                 + "只关开摄像头那一下的闪灯；接近灯 / 回家照明 / 远光 / 转向灯原厂不动。")
+                                .font(.caption2).foregroundStyle(.secondary)
                             Spacer()
                         }
 
@@ -1506,6 +1638,80 @@ struct MCUView: View {
                 } label: { Label("C. SR 显示增强（libApVizGodot + ap_visualization）",
                                  systemImage: "road.lanes") }
 
+                // ───────────────────────── D. EAP 无模块
+                let eflags = (backend.eapStatus["flags"] as? [String: Any]) ?? [:]
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("原理：不碰证书/.so，只把 VAPI_autopilot 写 Enhanced 并保持一组 EAP FEATURE_* 开关；"
+                             + "常驻 keepalive 每 5 秒核对写回，开机自启挂在 /home/tesla/fixip.sh 末尾。"
+                             + "刻意不碰 FSD 专属开关（实测会 DAS_autopilotState=Unavailable）。")
+                            .font(.caption).foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            chip(eflags["eap_running"] as? Bool ?? false, "keepalive 运行中")
+                            chip(eflags["eap_enhanced"] as? Bool ?? false, "VAPI Enhanced")
+                            chip(eflags["eap_hook"] as? Bool ?? false, "开机自启")
+                            chip(eflags["eap_summon"] as? Bool ?? false, "召唤就绪")
+                            chip(eflags["eap_autopark"] as? Bool ?? false, "自动泊车")
+                            Spacer()
+                            Button { Task { await backend.eapRefresh() } } label: {
+                                Label("读取现状", systemImage: "arrow.clockwise")
+                            }.disabled(backend.eapBusy || !backend.tunnelUp)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.eapApply() } } label: {
+                                Label("启用 EAP", systemImage: "play.circle.fill")
+                            }.buttonStyle(.borderedProminent)
+                             .disabled(backend.eapBusy || !backend.tunnelUp)
+                            Button { Task { await backend.eapRevert() } } label: {
+                                Label("停用并还原", systemImage: "arrow.uturn.backward")
+                            }.disabled(backend.eapBusy || !backend.tunnelUp)
+                            if backend.eapBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+
+                        ScrollView {
+                            Text(backend.eapMsg)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        }
+                        .frame(height: 100)
+                        .background(Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(6)
+                } label: { Label("D. EAP 无模块（sdv 开关法）", systemImage: "steeringwheel") }
+
+                // ───────────────────────── E. 车机重启后一键恢复
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("车机重启后 bind-mount / xpin / 标志文件全丢，但 /home 保留：每次启用都会记进 "
+                             + "/home/tesla/.trs_state.json，重启后点这里照单重放（哨兵回放 / 能力全放开 / 库补丁组 / SR / EAP）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 10) {
+                            Button { Task { await backend.restoreShow() } } label: {
+                                Label("查看记录", systemImage: "list.bullet")
+                            }.disabled(backend.restoreBusy || !backend.tunnelUp)
+                            Button { Task { await backend.restoreRun() } } label: {
+                                Label("一键恢复已装补丁", systemImage: "arrow.clockwise.circle.fill")
+                            }.buttonStyle(.borderedProminent)
+                             .disabled(backend.restoreBusy || !backend.tunnelUp)
+                            if backend.restoreBusy { ProgressView().controlSize(.small) }
+                            Spacer()
+                        }
+                        ScrollView {
+                            Text(backend.restoreMsg)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
+                        }
+                        .frame(height: 110)
+                        .background(Color(nsColor: .textBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                    }.padding(6)
+                } label: { Label("E. 车机重启后一键恢复", systemImage: "clock.arrow.circlepath") }
+
                 Text("注意：xpin、bind-mount、标志文件 / 补丁副本在车机重启后失效，重启后需重跑；"
                      + "固件升级会覆盖 QtCarServer / libQtCarGUI / libApVizGodot，补丁偏移可能变化，"
                      + "先看上面的状态是否「未知」。哨兵回放的实时画面（Live Camera）另有 App 端地区判断，本页不覆盖。")
@@ -1517,6 +1723,7 @@ struct MCUView: View {
             if backend.mcuStatus.isEmpty { Task { await backend.mcuRefresh() } }
             if backend.cgList.isEmpty { Task { await backend.cgRefresh() } }
             if backend.srStatus.isEmpty { Task { await backend.srRefresh() } }
+            if backend.eapStatus.isEmpty { Task { await backend.eapRefresh() } }
             // ROOTSSH_SCROLL=bottom：截图调试用，滚到底（都是 C 区）
             if ProcessInfo.processInfo.environment["ROOTSSH_SCROLL"] == "bottom" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
