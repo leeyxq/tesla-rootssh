@@ -48,17 +48,26 @@ jobs:
 
   macos:
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+    env:
+      # CI 上没有可用的签名钥匙串，跳过 sign.sh，避免 security 交互挂起
+      ROOTSSH_SKIP_SIGN: "1"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Xcode toolchain warm-up
+        run: |
+          xcodebuild -version
+          xcrun --show-sdk-path
+          swiftc --version
       - name: Python tests
         run: python3 -B -m unittest discover -s tests
       # build.sh 会用系统 /usr/bin/python3 创建 .venv39 安装 asyncssh，
-      # 并在 sign.sh 不可用时退回 ad-hoc 签名（CI 产物因此不受 Gatekeeper 信任，首次打开需手动放行）。
+      # ROOTSSH_SKIP_SIGN=1 时直接 ad-hoc 签名（CI 产物因此不受 Gatekeeper 信任，首次打开需手动放行）。
       - name: Build RootSSH.app
         run: sh mac/build.sh
+        timeout-minutes: 25
       - name: Verify bundle layout
         run: |
           S=mac/app/RootSSH.app/Contents/Resources/scripts

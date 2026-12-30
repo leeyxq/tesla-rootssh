@@ -57,7 +57,8 @@ cp "$PLIST" "$APP/Contents/Info.plist"
 cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "[5/5] 签名（持久证书，保证 TCC 授权跨版本有效）..."
-if [ -f ./sign.sh ]; then
+# CI 等无钥匙串环境可设置 ROOTSSH_SKIP_SIGN=1 跳过持久证书签名，直接 ad-hoc。
+if [ -f ./sign.sh ] && [ -z "${ROOTSSH_SKIP_SIGN:-}" ]; then
     # 签名失败（例如 ~/Library/Application Support/TeslaRootSSH 不可写）不应让整个构建中止
     sh ./sign.sh "$APP" || echo "  ⚠️ sign.sh 失败，退回 ad-hoc 签名"
 else
