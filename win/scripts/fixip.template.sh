@@ -42,6 +42,9 @@ KbdInteractiveAuthentication no
 AuthorizedKeysFile /home/tesla/.ssh/authorized_keys
 StrictModes no
 PidFile /tmp/sshd_tesla.pid
+# 隧道断开后及时回收车机侧会话，避免僵死 sshd 进程堆积
+ClientAliveInterval 15
+ClientAliveCountMax 3
 Subsystem sftp internal-sftp
 EOF
 chmod 600 /home/tesla/.ssh/sshd_tesla.conf
@@ -61,6 +64,13 @@ SSH=/usr/bin/ssh
 KEY=/home/tesla/.ssh/id_rev
 CONF=/home/tesla/.ssh/sshd_tesla.conf
 echo "=== revwatch start $(date) ===" >> "$LOG"
+# 重连退避：PC 不在时等待 3 -> 6 -> 12 -> 20 秒（封顶）。
+# ARP 表里出现电脑 MAC、或隧道曾维持 10 秒以上，都视为 PC 在线，退避归零。
+# 从启动或上次隧道断开算起，BUDGET 秒内没有建立过隧道就退出，
+# 并关闭本脚本拉起的 sshd。IP 经常变化，长期空等没有意义。
+BUDGET=600
+DELAY=3
+DEADLINE=$(( $(date +%s) + BUDGET ))
 while true; do
   mkdir -p /var/run/sshd
   chmod 755 /var/run/sshd 2>/dev/null
@@ -69,25 +79,46 @@ while true; do
   fi
   # 优先用 ARP 表里电脑 MAC 对应的当前 IP，再试常见地址
   CAND=""
-  IPMAC=$(ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" {print $1}' | head -1)
+  IPMAC=$(/sbin/ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" {print $1}' | head -1)
   [ -n "$IPMAC" ] && CAND="$IPMAC "
   CAND="$CAND __PC_IPS__ 192.168.137.1"
+  T0=$(date +%s)
   for H in $CAND; do
     [ -n "$H" ] || continue
     echo "$(date) try $H" >> "$LOG"
     "$SSH" -N -T -i "$KEY" -p 2222 \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o PreferredAuthentications=publickey -o PubkeyAuthentication=yes \
-      -o ConnectTimeout=4 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+      -o ConnectTimeout=2 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
       -o ExitOnForwardFailure=yes \
       -R 127.0.0.1:2200:127.0.0.1:2222 "rev@$H" >> "$LOG" 2>&1
-    sleep 1
+    # 隧道维持过一段时间才断开，说明 PC 在线，不必再试其他候选
+    [ $(( $(date +%s) - T0 )) -ge 10 ] && break
   done
   # 日志太大就截短
   if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 120000 ]; then
     tail -200 "$LOG" > /tmp/revwatch.trim && cat /tmp/revwatch.trim > "$LOG"
   fi
-  sleep 3
+  if [ $(( $(date +%s) - T0 )) -ge 10 ]; then
+    # 隧道曾建立：退避归零，重新开始计时
+    DELAY=3
+    DEADLINE=$(( $(date +%s) + BUDGET ))
+  else
+    if [ -n "$IPMAC" ]; then
+      DELAY=3
+    else
+      DELAY=$((DELAY * 2))
+      [ "$DELAY" -gt 20 ] && DELAY=20
+      echo "$(date) backoff ${DELAY}s" >> "$LOG"
+    fi
+    if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+      echo "$(date) no tunnel for ${BUDGET}s, exiting" >> "$LOG"
+      [ -f /tmp/sshd_tesla.pid ] && kill "$(cat /tmp/sshd_tesla.pid 2>/dev/null)" 2>/dev/null
+      rm -f /tmp/sshd_tesla.pid
+      exit 0
+    fi
+  fi
+  sleep "$DELAY"
 done
 EOF
 chmod 755 /home/tesla/revwatch.sh.new
