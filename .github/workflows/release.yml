@@ -1,0 +1,109 @@
+name: Build and release Tesla Root SSH
+
+# 推送 v* 标签即触发：Windows 与 macOS 并行构建，再汇总成一个 Release。
+# 标签带 -rc 等后缀时按预发布处理，不接管 Latest。
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  WIN_ZIP: TeslaRootSSH-win-x64.zip
+  MAC_DMG: Tesla-Root-SSH.dmg
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Configuration model tests
+        run: dotnet run --project tests/windows/ConfigReadTests.csproj -c Release
+      - name: Publish
+        run: dotnet publish win/TeslaRootSSH.csproj -c Release -r win-x64 --self-contained true -o publish
+      # 必须整目录打包：exe 依赖同目录的 scripts/ 与 dll，单独分发 exe 会静默退出。
+      - name: Package
+        run: Compress-Archive -Path publish/* -DestinationPath $env:WIN_ZIP
+      - name: Verify package layout
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$env:WIN_ZIP")
+          $names = $zip.Entries | ForEach-Object { $_.FullName }
+          foreach ($required in @('TeslaRootSSH.exe', 'scripts/agent_server.py', 'scripts/rev_ssh_server.py', 'scripts/fixip.template.sh', 'scripts/ssh/id_tesla', 'scripts/config_snapshot.py', 'scripts/catalog.tsv')) {
+            if ($names -notcontains $required) { Write-Error "missing $required in zip"; exit 1 }
+          }
+          Write-Host "zip entries: $($names.Count)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: ${{ env.WIN_ZIP }}
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Python tests
+        run: python3 -B -m unittest discover -s tests
+      # build.sh 会用系统 /usr/bin/python3 创建 .venv39 安装 asyncssh，
+      # 并在 sign.sh 不可用时退回 ad-hoc 签名（CI 产物因此不受 Gatekeeper 信任，首次打开需手动放行）。
+      - name: Build RootSSH.app
+        run: sh mac/build.sh
+      - name: Verify bundle layout
+        run: |
+          S=mac/app/RootSSH.app/Contents/Resources/scripts
+          for f in agent_server.py rev_ssh_server.py fixip.template.sh ssh/id_tesla config_snapshot.py _vendor/asyncssh/__init__.py; do
+            [ -e "$S/$f" ] || { echo "missing $f"; exit 1; }
+          done
+          /usr/bin/python3 -W ignore -c "import sys; sys.path.insert(0, '$S/_vendor'); import asyncssh; print('asyncssh', asyncssh.__version__)"
+      - name: Create DMG
+        run: |
+          STAGE=$(mktemp -d)
+          cp -R mac/app/RootSSH.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "Tesla Root SSH" -srcfolder "$STAGE" -ov -format UDZO "$MAC_DMG"
+          hdiutil verify "$MAC_DMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: ${{ env.MAC_DMG }}
+          if-no-files-found: error
+
+  release:
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum "$WIN_ZIP" "$MAC_DMG" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish tagged build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--generate-notes)
+          if [[ "${GITHUB_REF_NAME#v}" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag "${flags[@]}" \
+            --title "Tesla Root SSH ${GITHUB_REF_NAME#v}" \
+            dist/"$WIN_ZIP" dist/"$MAC_DMG" dist/SHA256SUMS.txt

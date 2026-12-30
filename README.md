@@ -21,6 +21,7 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 - [快速开始](#快速开始)
 - [五个页面](#五个页面)
 - [从源码构建](#从源码构建)
+- [发布](#发布)
 - [实现细节与已知坑](#实现细节与已知坑)
 - [常见问题](#常见问题)
 - [免责声明](#免责声明)
@@ -226,7 +227,19 @@ python3 -m venv .venv && .venv/bin/pip install asyncssh
 open app/RootSSH.app
 ```
 
-`build.sh` 里的 `-target arm64-apple-macosx26.0` 按需改成本机架构与部署版本。
+`build.sh` 以 macOS 13.0 为部署目标，同时编出 arm64 与 x86_64 合成 universal 二进制；需要调整时改脚本开头的 `DEPLOY`。脚本会用系统 `/usr/bin/python3` 创建 `.venv39` 安装 asyncssh，与应用运行时解释器保持一致。
+
+---
+
+## 发布
+
+推送 `v*` 形式的标签会触发 `.github/workflows/release.yml`：Windows 与 macOS 在 GitHub Actions 上并行构建，各自先跑离线测试，再生成 `TeslaRootSSH-win-x64.zip` 与 `Tesla-Root-SSH.dmg`，连同 `SHA256SUMS.txt` 一起发布为同名 Release。标签名含 `-`（例如 `v1.1.4-rc.1`）时按预发布处理，不接管 Latest。
+
+```sh
+git tag v1.1.4 && git push origin v1.1.4
+```
+
+Windows 产物不含内嵌 Python 运行时（`scripts/runtime/` 不在版本库中），运行时回落到系统 `python`，需要本机已安装 Python 3 并能在 PATH 中找到。macOS 产物在 CI 上只能做 ad-hoc 签名，首次打开需在「系统设置 → 隐私与安全性」点「仍要打开」；在本地运行 `mac/build.sh` 可获得持久证书签名，TCC 授权跨版本不失效。
 
 ---
 
