@@ -12,6 +12,7 @@ win/scripts/runtime/
 
 # ── macOS ──
 mac/.venv/
+mac/.venv39/
 mac/app/RootSSH.app/
 mac/app/RootSSH.app/Contents/Resources/scripts/_vendor/
 *.dmg

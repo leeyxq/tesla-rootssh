@@ -13,13 +13,20 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # 产物 minos 26.0，macOS 15 直接拒绝启动）。同时出 arm64 + x86_64 做 universal。
 DEPLOY=13.0
 SDK="$(xcrun --show-sdk-path)"
+# Xcode 26+ 的命令行 swiftc 不会自动加载 SwiftUI 宏插件（@State 等会报
+# "SwiftUIMacros.StateMacro could not be found"），指向平台自带的插件目录。旧 Xcode 没有该目录则跳过。
+PLUGIN_FLAG=""
+PLUGIN_DIR="$(xcode-select -p)/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+[ -d "$PLUGIN_DIR" ] && PLUGIN_FLAG="-plugin-path $PLUGIN_DIR"
 BIN_ARM="$(mktemp -u).arm64"
 BIN_X86="$(mktemp -u).x86_64"
 swiftc -swift-version 5 -parse-as-library -O \
     -target arm64-apple-macosx$DEPLOY -sdk "$SDK" \
+    $PLUGIN_FLAG \
     -framework SwiftUI -framework AppKit $BIN -o "$BIN_ARM"
 swiftc -swift-version 5 -parse-as-library -O \
     -target x86_64-apple-macosx$DEPLOY -sdk "$SDK" \
+    $PLUGIN_FLAG \
     -framework SwiftUI -framework AppKit $BIN -o "$BIN_X86"
 lipo -create "$BIN_ARM" "$BIN_X86" -output "$APP/Contents/MacOS/RootSSH"
 rm -f "$BIN_ARM" "$BIN_X86"
@@ -33,18 +40,31 @@ cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
 cp -R ssh "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."
-.venv/bin/pip install -q --target "$SCRIPTS/_vendor" asyncssh
+# 应用运行时用的是系统 /usr/bin/python3（见 main.swift Paths.python），_vendor 里的
+# 二进制包必须与它同版本。优先使用由系统解释器创建的 .venv39，其次才是 .venv。
+PIP=".venv/bin/pip"
+[ -x .venv39/bin/pip ] || /usr/bin/python3 -m venv .venv39 2>/dev/null
+[ -x .venv39/bin/pip ] && PIP=".venv39/bin/pip"
+"$PIP" install -q --target "$SCRIPTS/_vendor" asyncssh
 find "$SCRIPTS/_vendor" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
 
 echo "[4/5] Info.plist + 图标 ..."
-cp app/Info.plist "$APP/Contents/Info.plist"
-cp AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# 仓库内的实际位置是 app/RootSSH/Info.plist 与 ../assets/mac-AppIcon.icns；
+# 兼容曾经放在 mac/app 与 mac/ 下的本地文件。
+PLIST="app/Info.plist"; [ -f "$PLIST" ] || PLIST="app/RootSSH/Info.plist"
+ICON="AppIcon.icns";   [ -f "$ICON" ]   || ICON="../assets/mac-AppIcon.icns"
+cp "$PLIST" "$APP/Contents/Info.plist"
+cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
 
 echo "[5/5] 签名（持久证书，保证 TCC 授权跨版本有效）..."
-if [ -x "$(dirname "$0")/sign.sh" ]; then
-    sh "$(dirname "$0")/sign.sh" "$APP"
+if [ -f ./sign.sh ]; then
+    # 签名失败（例如 ~/Library/Application Support/TeslaRootSSH 不可写）不应让整个构建中止
+    sh ./sign.sh "$APP" || echo "  ⚠️ sign.sh 失败，退回 ad-hoc 签名"
 else
-    echo "  ⚠️ 找不到 sign.sh，退回 ad-hoc 签名（每次重建都会让「完全磁盘访问」授权失效）"
+    echo "  ⚠️ 找不到 sign.sh，退回 ad-hoc 签名"
+fi
+if ! codesign --verify "$APP" >/dev/null 2>&1; then
+    echo "  ⚠️ ad-hoc 签名：每次重建都会让「完全磁盘访问」授权失效"
     codesign --force --deep --sign - "$APP"
 fi
 codesign --verify --verbose=2 "$APP" 2>&1 | tail -2
