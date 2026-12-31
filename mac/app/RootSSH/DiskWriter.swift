@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 
 // MARK: - 原生写盘（不经 python 子进程）
 //
@@ -34,17 +35,115 @@ enum DiskWriter {
         return b
     }
 
-    /// 设备总字节数与逻辑扇区大小，走 ioctl 而非 WMI/diskutil 猜测
-    static func geometry(_ dev: String) -> (total: Int, bps: Int)? {
-        let fd = open(dev, O_RDONLY)
-        guard fd >= 0 else { return nil }
-        defer { close(fd) }
+    struct Geometry { var total: Int; var bps: Int; var source: String }
 
-        var bps: UInt32 = 0
-        guard ioctl(fd, IOC_BLOCKSIZE, &bps) == 0, bps > 0 else { return nil }
-        var count: UInt64 = 0
-        guard ioctl(fd, IOC_BLOCKCOUNT, &count) == 0, count > 0 else { return nil }
-        return (Int(count) * Int(bps), Int(bps))
+    /// 设备总字节数与逻辑扇区大小。三条路依次试，并带回「为什么读不到」的诊断文本：
+    ///   1) open(/dev/diskN | /dev/rdiskN) + DKIOC ioctl —— 两条节点都试（挂载中的卷 / 某些
+    ///      桥只许其中一条 open；open 被 EPERM 拒时说明 TCC 没覆盖本进程）
+    ///   2) IOKit：直接读 IOMedia 的 Size/BlockSize 属性，**不 open 设备节点**
+    ///      —— TCC 拒了 open 也能拿到容量（社区报「读不到设备几何信息（/dev/disk4），euid=0」
+    ///      这一句把真因吞掉了，这里补上来源与 errno）
+    ///   3) diskutil info -plist（子进程读 IORegistry）
+    static func geometryDiag(_ dev: String) -> (g: Geometry?, err: String) {
+        var errs: [String] = []
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "disk")
+        let raw = dev.hasPrefix("/dev/rdisk") ? dev
+                  : dev.replacingOccurrences(of: "/dev/disk", with: "/dev/rdisk")
+        for p in (raw == base ? [base] : [raw, base]) {
+            let fd = open(p, O_RDONLY)
+            if fd < 0 {
+                errs.append("\(p): open \(String(cString: strerror(errno)))(\(errno))")
+                continue
+            }
+            var bps: UInt32 = 0
+            let r1 = ioctl(fd, IOC_BLOCKSIZE, &bps)
+            let e1 = errno
+            var count: UInt64 = 0
+            let r2 = ioctl(fd, IOC_BLOCKCOUNT, &count)
+            let e2 = errno
+            close(fd)
+            if r1 == 0, r2 == 0, bps > 0, count > 0 {
+                return (Geometry(total: Int(count) * Int(bps), bps: Int(bps), source: "ioctl"), "")
+            }
+            errs.append("\(p): DKIOC ioctl r1=\(r1)(bps=\(bps),errno=\(e1) \(String(cString: strerror(e1)))) "
+                        + "r2=\(r2)(count=\(count),errno=\(e2) \(String(cString: strerror(e2))))")
+        }
+        if let g = iokitGeometry(dev) {
+            return (Geometry(total: g.total, bps: g.bps, source: "iokit"), errs.joined(separator: "；"))
+        }
+        errs.append("IOKit: 找不到该盘的 IOMedia 属性（设备节点已不在？）")
+        if let g = diskutilGeometry(dev) {
+            return (Geometry(total: g.total, bps: g.bps, source: "diskutil"), errs.joined(separator: "；"))
+        }
+        errs.append("diskutil info: 也读不到 TotalSize")
+        return (nil, errs.joined(separator: "；"))
+    }
+
+    /// 取几何信息；第一次读不到时先卸载卷再重试一次（挂载中的卷 / 某些桥只允许卸载后 open）
+    static func geometryWithUnmount(_ dev: String) -> (g: Geometry?, err: String) {
+        var gd = geometryDiag(dev)
+        if gd.g == nil {
+            _ = unmount(dev)
+            gd = geometryDiag(dev)
+        }
+        return gd
+    }
+
+    /// 兼容旧签名（只要 total/bps 的调用方）
+    static func geometry(_ dev: String) -> (total: Int, bps: Int)? {
+        return geometryDiag(dev).g.map { ($0.total, $0.bps) }
+    }
+
+    /// IOKit：/dev/disk4 与 /dev/rdisk4 对应同一个 IOMedia 节点（BSD Name）
+    static func iokitGeometry(_ dev: String) -> (total: Int, bps: Int)? {
+        var name = (dev as NSString).lastPathComponent
+        if name.hasPrefix("r") { name = String(name.dropFirst()) }
+        guard name.hasPrefix("disk") else { return nil }
+        guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, name) else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var size: Int64 = 0
+        if let p = IORegistryEntryCreateCFProperty(service, "Size" as CFString, kCFAllocatorDefault, 0) {
+            size = (p.takeRetainedValue() as? NSNumber)?.int64Value ?? 0
+        }
+        var bps = 512
+        if let p = IORegistryEntryCreateCFProperty(service, "BlockSize" as CFString, kCFAllocatorDefault, 0) {
+            bps = (p.takeRetainedValue() as? NSNumber)?.intValue ?? 512
+        }
+        guard size > 0, bps > 0 else { return nil }
+        return (Int(size), bps)
+    }
+
+    static func diskutilGeometry(_ dev: String) -> (total: Int, bps: Int)? {
+        let base = dev.replacingOccurrences(of: "/dev/rdisk", with: "disk")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
+        p.arguments = ["info", "-plist", base]
+        let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+        do { try p.run() } catch { return nil }
+        p.waitUntilExit()
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let pl = (try? PropertyListSerialization.propertyList(from: d, options: [], format: nil)) as? [String: Any] else {
+            return nil
+        }
+        let total = (pl["TotalSize"] as? NSNumber)?.intValue ?? (pl["Size"] as? NSNumber)?.intValue ?? 0
+        let bps = (pl["DeviceBlockSize"] as? NSNumber)?.intValue ?? 512
+        guard total > 0, bps > 0 else { return nil }
+        return (total, bps)
+    }
+
+    /// 读不到几何信息时给人看的排查提示（别只留一句「读不到设备几何信息」）
+    static func geometryHint(_ dev: String) -> String {
+        if !FileManager.default.fileExists(atPath: dev) {
+            return "设备节点 \(dev) 不存在：U 盘可能已拔出或重新枚举（盘号变了）——点「刷新 U 盘」重选后再试。"
+        }
+        return "设备节点存在但读不到容量：确认选的是整盘 U 盘（/dev/diskN）而不是分区或合成 APFS 容器；"
+             + "外接盘拔插一次后点「刷新 U 盘」；仍不行看「完全磁盘访问」有没有给 RootSSH.app 授权。"
+    }
+
+    static func geometryErrText(_ dev: String, _ err: String) -> String {
+        return "读不到设备几何信息（\(dev)）\n\(err)\n\(geometryHint(dev))"
     }
 
     /// 载荷落点（扇区字节偏移、扇区内偏移、LBA）
@@ -145,15 +244,15 @@ enum DiskWriter {
         guard let payload = buildPayload(cmd) else {
             msg = "命令过长：载荷超过 512 字节"; return done()
         }
-        guard let g = geometry(dev) else {
-            msg = "读不到设备几何信息（\(dev)）"; return done()
+        let gd = geometryWithUnmount(dev)
+        guard let g = gd.g else {
+            msg = geometryErrText(dev, gd.err); return done()
         }
         let (off, inSector, lbaV) = payloadOffset(total: g.total, bps: g.bps)
         lba = lbaV
 
         // 先卸载卷：挂载状态下即使 root 也会被拒
         _ = unmount(dev)
-
         let op = openRW(dev)
         guard let fd = op.fd else {
             msg = "两条写盘路径都被拒绝：" + op.errs.joined(separator: "；")
@@ -240,11 +339,13 @@ enum DiskWriter {
         guard data.count == lvmImageSize else {
             msg = "镜像大小 \(data.count) 字节，应为 \(lvmImageSize)（128 MiB）"; return done()
         }
-        guard let g = geometry(dev) else {
-            msg = "读不到设备几何信息（\(dev)）"; return done()
+        let gd = geometryWithUnmount(dev)
+        guard let g = gd.g else {
+            msg = geometryErrText(dev, gd.err); return done()
         }
         guard g.total >= lvmImageSize else {
-            msg = "U 盘只有 \(g.total / 1024 / 1024) MiB（< 128 MiB），放不下 LVM 镜像"; return done()
+            msg = "U 盘只有 \(g.total / 1024 / 1024) MiB（< 128 MiB），放不下 LVM 镜像"
+                + "（容量来源 \(g.source)，块大小 \(g.bps)）"; return done()
         }
 
         // 先卸载卷：挂载状态下即使 root 也会被拒

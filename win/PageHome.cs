@@ -72,7 +72,7 @@ internal static class PageHome
         y += 70;
 
         // 组2 专用 U 盘
-        var g2 = Ui.Group("2. 专用 U 盘（只写末尾 N-2 扇区，不会清空现有文件）"); g2.Location = new Point(20, y); Add(g2); y += 26;
+        var g2 = Ui.Group("2. 200.11 及以下车机 · REMOVE_CMD 盘（只写末尾 N-2 扇区，不会清空现有文件）"); g2.Location = new Point(20, y); Add(g2); y += 26;
         var dl = Ui.Text("U 盘"); dl.Location = new Point(24, y + 4); Add(dl);
         var disk = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 460, Location = new Point(70, y) }; Add(disk);
         var dr = Ui.Btn("刷新 U 盘", 84); dr.Location = new Point(540, y); Add(dr);
@@ -112,10 +112,11 @@ internal static class PageHome
         y += 100;
 
         // 组2b 300.12 LVM 触发盘（整盘 128 MiB，会清空 U 盘）
-        var g2b = Ui.Group("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）"); g2b.Location = new Point(20, y); Add(g2b); y += 26;
-        var lvmSub = Ui.Sub1("2026.26.300.12 车机走 LVM 触发链（B_66030 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 root 代理），"
-                           + "与上面的 REMOVE_CMD 末扇区链是两条独立的路。整盘写入 128 MiB 镜像，会清空该 U 盘的原有文件（专用 U 盘，≥ 128 MiB）。");
-        lvmSub.Location = new Point(24, y); lvmSub.MaximumSize = new Size(1040, 0); Add(lvmSub); y += 40;
+        var g2b = Ui.Group("2b. 300.12 车机 · LVM 触发盘（整盘 128 MiB，会清空 U 盘）"); g2b.Location = new Point(20, y); Add(g2b); y += 26;
+        var lvmSub = Ui.Sub1("2026.26.300.12 车机走 LVM 触发链（恶意 PV 元数据 → LBA0 加载器 → LBA 131072 代理），"
+                           + "和上面 200.11 的 REMOVE_CMD 末扇区链是两条独立的路：U 盘只能二选一（整盘被认成 LVM2_member 就不再是 isw_raid_member）。"
+                           + "整盘写入 128 MiB 镜像，会清空该 U 盘原有文件（专用盘，≥ 128 MiB）。");
+        lvmSub.Location = new Point(24, y); lvmSub.MaximumSize = new Size(1040, 0); Add(lvmSub); y += 46;
         var bLvm = Ui.Primary("制作 300.12 LVM 触发盘（整盘写）", 240); bLvm.Location = new Point(24, y); Add(bLvm);
         var bLvmChk = Ui.Btn("LVM 盘检查", 110); bLvmChk.Location = new Point(274, y); Add(bLvmChk);
         var lvmInfo = Ui.Sub1("镜像里的 REV_HOSTS 用上面选中的网卡 IP（换 Wi-Fi 要重做）"); lvmInfo.Location = new Point(394, y + 7); Add(lvmInfo);
@@ -123,10 +124,19 @@ internal static class PageHome
         // 芯片：AMD(Ryzen) 与 Atom(Intel MCU2) 的 lvm2 堆布局不同 → 元数据里 pe 调参不同
         var lvmChipLbl = Ui.Sub1("车机芯片"); lvmChipLbl.Location = new Point(24, y + 7); Add(lvmChipLbl);
         var lvmChip = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 170, Location = new Point(84, y) }; Add(lvmChip);
-        lvmChip.Items.Add("AMD（Ryzen）");
-        lvmChip.Items.Add("Atom（Intel MCU2）");
+        lvmChip.Items.Add("AMD（Ryzen · infoz）");
+        lvmChip.Items.Add("Atom（Intel MCU2 · ice）");
         lvmChip.SelectedIndex = 0;
         var lvmChipHint = Ui.Sub1("选错芯片 = pvscan 读完元数据就退出（不执行加载器）"); lvmChipHint.Location = new Point(264, y + 7); Add(lvmChipHint);
+        y += 34;
+        // 代理：SSH 反连（默认）/ 扇区邮箱（免网络，插车 10 秒拔回电脑就能看结果）
+        var lvmAgentLbl = Ui.Sub1("代理"); lvmAgentLbl.Location = new Point(24, y + 7); Add(lvmAgentLbl);
+        var lvmAgent = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 420, Location = new Point(84, y) }; Add(lvmAgent);
+        lvmAgent.Items.Add("SSH 反连（需本机 HTTP 8000 + 2222）");
+        lvmAgent.Items.Add("扇区邮箱（预埋 id; uname -a，免网络）");
+        lvmAgent.Items.Add("扇区邮箱 + 预埋触发命令（拉 fixip.sh）");
+        lvmAgent.SelectedIndex = 0;
+        var lvmAgentHint = Ui.Sub1("邮箱版插车 10 秒 → 拔回电脑 →「LVM 盘检查」看输出区"); lvmAgentHint.Location = new Point(514, y + 7); Add(lvmAgentHint);
         y += 44;
 
         // 组3 一键操作
@@ -151,8 +161,9 @@ internal static class PageHome
         void Log(string t) => log.AppendText($"[{DateTime.Now:HH:mm:ss}] {t}\r\n");
         void LogDiag() { foreach (var ln in ServiceMgr.DiagSummary().Split('\n')) { var s = ln.TrimEnd('\r'); if (s.Trim().Length > 0) Log(s); } }
         y += 216;
-        var usage = Ui.Sub1("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。"
-                          + "300.12 车机：点 2b 区「制作 300.12 LVM 触发盘（整盘写）」（会清空 U 盘），插车机等 5~10 秒再拔。");
+        var usage = Ui.Sub1("先对固件选路：车机 软件 → 版本号 是 2026.26.200.11 及以下 → 用 2 区 + 3 区「一键制作 U 盘并启动 SSH」（只写末扇区，不清盘）；"
+                          + "是 2026.26.300.12 → 用 2b 区（整盘写，会清空 U 盘，插车机等 5~10 秒再拔）。两条链互斥：U 盘整盘被认成 LVM2_member 时 REMOVE_CMD 不会触发，反之亦然。"
+                          + "电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi / 换 IP 后要重新制作一次。");
         usage.Location = new Point(20, y); usage.MaximumSize = new Size(1040, 0); Add(usage);
 
         void RefreshStatus() { status.Text = StatusText(); }
@@ -214,7 +225,9 @@ internal static class PageHome
             var ips = new List<string> { ip };
             foreach (var n in nics) if (!ips.Contains(n.ip)) ips.Add(n.ip);
             var chipArg = lvmChip.SelectedIndex == 1 ? "atom" : "amd";
-            var (rc, o) = Backend.RunPython("lvm_usb.py", $"--build --ips \"{string.Join(" ", ips)}\" --port 2222 --chip {chipArg}");
+            var agentArg = lvmAgent.SelectedIndex == 1 ? " --agent sector"
+                         : (lvmAgent.SelectedIndex == 2 ? " --agent sector --trigger" : "");
+            var (rc, o) = Backend.RunPython("lvm_usb.py", $"--build --ips \"{string.Join(" ", ips)}\" --port 2222 --chip {chipArg}{agentArg}");
             if (rc != 0 || !o.Contains("\"ok\": true"))
             {
                 Log("❌ 生成 LVM 镜像失败：" + o.Trim());
@@ -226,7 +239,8 @@ internal static class PageHome
                 var image = System.IO.File.ReadAllBytes(LvmDisk.ImagePath);
                 var r = LvmDisk.Write(d.Index, image);
                 Log(r.Msg);
-                if (r.Ok) MessageBox.Show("制作成功！整盘写入 128 MiB LVM 镜像（会清空 U 盘）。\n插到车机 USB 口，等 5~10 秒再拔掉。", "Tesla Root SSH");
+                if (r.Ok) MessageBox.Show("制作成功！整盘写入 128 MiB LVM 镜像（会清空 U 盘）。\n插到车机 USB 口，等 5~10 秒再拔掉。"
+                    + (agentArg.Length > 0 ? "\n扇区邮箱模式：插车 10 秒后拔回电脑，点「LVM 盘检查」看输出区有没有 uid=0(root)。" : ""), "Tesla Root SSH");
                 UpdDisk();
             }
             catch (Exception ex) { Log("LVM 写盘异常：" + ex.Message); }

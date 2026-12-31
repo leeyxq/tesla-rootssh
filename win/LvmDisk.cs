@@ -51,6 +51,8 @@ public static class LvmDisk
             string head = System.Text.Encoding.ASCII.GetString(blob, 0, 16);
             bool isLvm = head.StartsWith("#!/bin/sh");
             string ag = System.Text.Encoding.ASCII.GetString(agent, 0, 9);
+            string agTxt = System.Text.Encoding.ASCII.GetString(agent);
+            bool isSector = agTxt.Contains("skip=131200") && agTxt.Contains("seek=131264");
             // 裸盘读写必须扇区对齐：整扇区读 512 字节再看首字节（读 1 字节会 ERROR_INVALID_PARAMETER）
             var msec = new byte[512];
             bool gotMark = UsbDisk.ReadAt(h, 131329L * 512, 512, msec, out _);
@@ -59,12 +61,40 @@ public static class LvmDisk
                                    : $"（车机没跑过这个盘：LBA 131329 标记=0x{msec[0]:X2}，不是 0x4C → 芯片/pe 不匹配或 udev 没起 pvscan，见 esp32/README.md）");
             r.Ok = true;
             r.Msg = (isLvm ? "LBA0 是 LVM 加载器，" : "LBA0 不是 LVM 加载器，")
-                  + (ag == "#!/bin/sh" ? "LBA 131072 有 root 代理。" : "LBA 131072 无代理。")
+                  + (isSector ? "LBA 131072 是扇区邮箱代理（免网络）。" : (ag == "#!/bin/sh" ? "LBA 131072 是 SSH 反连代理。" : "LBA 131072 无代理。"))
                   + marker;
+            if (isSector)
+            {
+                // 扇区邮箱：131200 命令区 / 131264 输出区（16 KiB）/ 131328 状态区
+                var cmdSec = new byte[512];
+                if (UsbDisk.ReadAt(h, 131200L * 512, 512, cmdSec, out _))
+                    r.Msg += "\n命令区 131200：" + Clean(System.Text.Encoding.UTF8.GetString(cmdSec)).Replace("\n", " | ");
+                var outSec = new byte[32 * 512];
+                if (UsbDisk.ReadAt(h, 131264L * 512, outSec.Length, outSec, out _))
+                {
+                    string o = Clean(System.Text.Encoding.UTF8.GetString(outSec));
+                    if (o.Length > 0) r.Msg += "\n输出区 131264：\n" + (o.Length > 1200 ? o.Substring(0, 1200) : o);
+                }
+                var statSec = new byte[512];
+                if (UsbDisk.ReadAt(h, 131328L * 512, 512, statSec, out _))
+                {
+                    string st = Clean(System.Text.Encoding.UTF8.GetString(statSec));
+                    if (st.Length > 0) r.Msg += "\n状态 131328：" + st;
+                }
+                var outAll = new byte[32 * 512];
+                if (UsbDisk.ReadAt(h, 131264L * 512, outAll.Length, outAll, out _)
+                    && Clean(System.Text.Encoding.UTF8.GetString(outAll)).Contains("uid=0(root)"))
+                    r.Msg += "\n✅ ROOT CONFIRMED：输出区含 uid=0(root)";
+                else if (msec[0] == 0x4C)
+                    r.Msg += "\n⚠️ 加载器跑过但输出区还空：插车等 10 秒以上再拔；改命令要换 id（131200 的 id 必须递增）";
+            }
             return r;
         }
         finally { UsbDisk.CloseHandle(h); }
     }
+
+    /// 扇区文本清理：NUL → 空格、去尾空白
+    private static string Clean(string t) => t.Replace('\0', ' ').TrimEnd();
 
     public static UsbDisk.OpResult Write(int index, byte[] image, bool allowSystem = false)
     {

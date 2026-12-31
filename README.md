@@ -5,7 +5,7 @@
 **特斯拉车机一键 Root + SSH 通道 —— Windows / macOS 双平台**
 
 利用车机 udev 的 `REMOVE_CMD` 触发链：特制 U 盘 → 拔盘触发 → 车机从本机 `HTTP:8000` 下载并执行脚本 → 建立反向 SSH 隧道 → 本机拿到 root shell。
-**2026.26.300.12 车机**走另一条 LVM 触发链（`B_66030` 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 root 代理），同样建立反向 SSH 隧道；两条链并行，界面里各自一个按钮。
+**2026.26.300.12 车机**走另一条 LVM 触发链（`B_66030` 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 代理：SSH 反连或免网络的扇区邮箱），同样建立反向 SSH 隧道；两条链并行、互斥，界面里各自一个按钮。
 
 Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文文案 1:1 对应，**卡密 / 联网激活已完全移除**。
 
@@ -65,7 +65,18 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 
 `/home` 分区重启后保留，所以**落地过一次之后，后续重连不再需要写盘** —— 直接点「只启动 SSH 通道」即可。车机侧的 `revwatch.sh` 从启动（或上次隧道断开）算起 10 分钟内没有建立隧道会自动退出并关闭 sshd，因为两边的地址都可能变化、长期空等没有意义；退出后需要重新插拔 U 盘触发一次 `fixip.sh` 才能再连。车机重启后同理。
 
-### 300.12（AMD）车机：LVM 触发链
+### 先选路：200.11 及以下 → REMOVE_CMD 盘；300.12 → LVM 触发盘
+
+同一支 U 盘**只能二选一**：`blkid` 对整盘只给一个 `ID_FS_TYPE`。200.11 链要 `isw_raid_member`（末扇区 `Intel Raid ISM Cfg Sig.`），300.12 链要 `LVM2_member`（LBA0 的 `LABELONE`）——`idinfos[]` 里 isw 探针排在 lvm2 前面，同时命中就整盘判成 `isw_raid_member`，`69-dm-lvm.rules` 的 `ENV{ID_FS_TYPE}!="LVM2_member", GOTO="lvm_end"` 直接把 pvscan 挡掉。所以：
+
+| 车机固件 | 用哪个盘 | 写盘方式 |
+|---|---|---|
+| 2026.26.200.11 及以下（`uname -a` 里的 hostname 是 `infoz`，AMD 车机） | 「2. 200.11 及以下车机 · REMOVE_CMD 盘」+「一键制作 U 盘并启动 SSH」 | **只写末扇区**（LBA 总扇区数 − 2），不清空 U 盘里的文件 |
+| 2026.26.300.12（`uname -a` 的 hostname 是 `ice`、内核 `5.4.302-PLK`，Atom / AMD 都有） | 「2b. 300.12 车机 · LVM 触发盘」 | **整盘写 128 MiB**，会清空该 U 盘（专用盘） |
+
+固件判据（车机端）：`cat /usr/lib/udev/rules.d/50-udev-default.rules | wc -l` → **117 行含 `REMOVE_CMD` hook = 200.11 及以下，115 行 = 300.12**（300.12 删了 `ACTION=="remove", ENV{REMOVE_CMD}!="", RUN+="$env{REMOVE_CMD}"` 那条）。`uname -a` 主机名：`infoz` = AMD；`ice` + `Linux ice 5.4.302-PLK` + `Intel(R) Atom(TM) Processor A3950 @ 1.60GHz` = Atom（Intel MCU2）。
+
+### 300.12 车机：LVM 触发链（AMD / Atom）
 
 2026.26.300.12 上 `REMOVE_CMD` 这条路走不通了，改走 **LVM PV 元数据**（`B_66030`）触发：
 
@@ -86,20 +97,38 @@ Windows 版（C# / .NET 10 WinForms）与 macOS 版（SwiftUI）功能与中文�
 - **`REV_HOSTS` 写死在镜像里**：生成镜像时把当前选中的网卡 IP 填进去，换 Wi-Fi / 换 IP 要重做整盘
 - **整盘写入会清空 U 盘**（≥ 128 MiB 的专用盘），和 `REMOVE_CMD` 的「只写末 512 字节」不同 —— 界面里是另一个按钮，写前会弹确认
 - 车机侧装的东西和 200.x 完全一致：`sshd :2222`（`id_tesla` 公钥）+ `revwatch`（`id_rev` 反连）+ `curl` 拉 `/home/tesla/fixip.sh`，所以隧道建立后的配置/命令/文件/AI/补丁各页照常用
-- 产物：`mac/lvm/B_66030_blob.bin`（sha256 `2c04da17…`）+ `mac/lvm/ssh_agent.sh`（模板，含 cgroup 迁移块 + fixip 拉取块）
+- 产物：`mac/lvm/B_66030_blob.bin`（sha256 `2c04da17…`）+ `mac/lvm/ssh_agent.sh`（模板，含 cgroup 迁移块 + fixip 拉取块）+ `mac/lvm/sector_agent.sh`（扇区邮箱脚本，1777 B）
+
+#### 300.12 的两种盘面：SSH 反连 vs 扇区邮箱
+
+LBA 0..20 的 blob 一样，**只有 LBA 131072 的代理不同**（`--agent ssh|sector`，界面 2b 区「代理」下拉）：
+
+| `--agent` | LBA 131072 | 通知机制 | 需要电脑起服务 | 用途 |
+|---|---|---|---|---|
+| `ssh`（默认） | `ssh_agent.sh`（≤ 8192 B） | 装 `sshd:2222` + `revwatch` 反连 `PC:2222` | 要（HTTP 8000 + 反向 SSH 2222） | 拿到 root shell，之后配置/命令/文件/AI/补丁全套 |
+| `sector` | `sector_agent.sh`（1777 B） | **扇区邮箱**：每 1 秒读 LBA 131200 的 `<id>\n<命令>` 执行，输出写 LBA 131264（32 扇区 / 16 KiB），状态写 LBA 131328 | **不要**（不联网、不装东西） | 真车验证 / 只读命令 / 预埋命令带结果回读 |
+| `sector` + `--trigger` | 同上，LBA 131200 预埋「拉 fixip.sh 的 curl 循环」 | 同上 | 要（拉 fixip.sh 后走 ssh 链） | 无网探测确认后直接落地 |
+
+扇区邮箱的常量（`lvm_usb.py`）：`CMD_LBA=131200`、`OUT_LBA=131264`（`OUT_SECTORS=32`）、`STAT_LBA=131328`、`RAN_MARK_LBA=131329`（`L`）、调试标志 `131400/131408/131416/131424/131432/131440/131448`（`X A 1 2 3 4 5`）。
+
+**Atom + `--agent sector` + 默认命令 `id; uname -a` 的镜像就是交接包真车验证过的那个盘**：sha256 `f699e1e53feee2485cab3c51e29decd8df52e02e3d9abf17a56ded08a7ae0355`（`tests/test_lvm_chip.py::TestSectorMailbox` 逐字节锁住）。真车环境：`Linux ice 5.4.302-PLK`、`Intel(R) Atom(TM) Processor A3950 @ 1.60GHz`、glibc 2.41、中国区 `2026.26.300.12`，输出区回写 `uid=0(root)`。**纯 U 盘，不需要 ESP32。**
+
+扇区邮箱模式的判读（`--inspect` / 界面「LVM 盘检查」）：`agent_mode=sector`、`ran`（131329 首字节 `0x4C`）、`cmd`（131200 的预埋命令）、`status`（131328，`<id> <rc>`）、`out`（131264 的输出）、`flags`（7 个调试标志）、`root_confirmed`（输出区含 `uid=0(root)`）。改命令要换 id（agent 内存里记着上次的 `last`）：`lvm_usb.py --send-cmd "id" /dev/diskN`（自动取旧 id + 1）。
 
 #### 两套芯片：AMD（Ryzen）与 Atom（Intel MCU2）
 
 300.12 的 `lvm2` 是同一个 2.03.31，但 AMD 与 Atom（Intel MCU2）的 rootfs 是**两份不同编译产物**，`cmd_context` 的堆偏移不重合。恶意 PV 元数据里 `testlv` 的 `stripes` 数组有 4 个特殊 extent 值就是「受控数据」（越界写进 `cmd_context` 一带）：
 
-| 槽位 | AMD（`B_66030`） | Atom（社区实测） |
+| 槽位 | AMD（`B_66030`） | Atom（Intel MCU2，**真车验证**） |
 |---|---|---|
-| pe49（= `cmd->filter` − 0x230） | 417287 = 0x65e07 | **433687 = 0x69e17** |
+| pe49 | 417287 = 0x65e07 | **433687 = 0x69e17**（= 0x69c77 + 0x1a0） |
 | pe55 | 268362996 | 268362996 |
 | pe59 | 268132868 | 268132868 |
 | pe61 | 266562673 | **266586921 = 0xfe3cb29** |
 
-界面 2b 区多了「车机芯片」下拉（AMD / Atom），`lvm_usb.py --build --chip atom` 会在 AMD 原厂 blob 上**原地改这 4 个数字并重算 LVM2 的两处 CRC**（`mda_header` 自身 + `raw_locn[0]`），不另存 blob 文件；AMD 原厂 blob 一字节不动。选错芯片的表现是：`pvscan` 读完元数据就退出（不执行 LBA0 加载器），车机没有任何反应也不报错。`--inspect` 会按 blob 的 sha256 回显识别出的芯片（`chip: amd|atom`）。
+`cmd->filter` 偏移 F = `pe49 + 0x229`：AMD = **0x66030**（417287 + 0x229），Atom = **0x6a040**（433687 + 0x229）。早期笔记/静态分析报告里写的「F − 0x230」是笔误（0x66030 − 0x230 = 0x65e00 ≠ 0x65e07），真车验证的是 +0x229。Atom 的 pe61 比 AMD 大 24248（不是 16 的倍数），**是独立自由度**——不能用 AMD 调出来的 (F, A/B shift) 两轴模型外推 Atom。`pe55 / pe59` 与 AMD 相同。Atom blob sha256 `5ea143f9…`，由 `retune_blob` 在 AMD 原厂 blob 上原地改 4 个数 + 重算两处 CRC 得到。
+
+界面 2b 区有「车机芯片」下拉（AMD / Atom）与「代理」下拉（SSH 反连 / 扇区邮箱 / 扇区邮箱 + 触发命令），`lvm_usb.py --build --chip atom` 会在 AMD 原厂 blob 上**原地改这 4 个数字并重算 LVM2 的两处 CRC**（`mda_header` 自身 + `raw_locn[0]`），不另存 blob 文件；AMD 原厂 blob 一字节不动。选错芯片的表现是：`pvscan` 读完元数据就退出（不执行 LBA0 加载器），车机没有任何反应也不报错。`--inspect` 会按 blob 的 sha256 回显识别出的芯片（`chip: amd|atom`）。
 
 ---
 
@@ -147,7 +176,8 @@ tesla-rootssh/
 │   ├── lvm_usb.py            300.12 LVM 触发盘（--build / --inspect / --device）
 │   ├── lvm/
 │   │   ├── B_66030_blob.bin  恶意 PV 元数据 + LBA0 加载器（10752 B）
-│   │   └── ssh_agent.sh      LBA 131072 root 代理模板（__ REV_HOSTS / REV_PORT）
+│   │   ├── ssh_agent.sh      LBA 131072 root 代理模板（__ REV_HOSTS / REV_PORT）
+│   │   └── sector_agent.sh   LBA 131072 扇区邮箱代理（1777 B，= esp32 sketch 里的 AGENT_SCRIPT）
 │   ├── netinfo.py            探测本机私有 IP / MAC
 │   ├── make_fixip.py         用本机 IP 填 fixip.template.sh
 │   ├── connect.sh            连车机 root shell
@@ -172,7 +202,7 @@ tesla-rootssh/
 2. 右键 `TeslaRootSSH.exe` →「以管理员身份运行」（写 U 盘需要）
 3. ①页选好网卡（显示 PC 的 IP / MAC）→ 选好 U 盘 → 点「一键制作 U 盘并启动 SSH」（200.x 及以下固件）
    **300.12 固件**：选好 U 盘 → 点 2b 区的「制作 300.12 LVM 触发盘（整盘写）」（会清空该 U 盘）
-4. 把 U 盘插到车机 USB 口，等 3~5 秒（300.12 等 5~10 秒）拔出
+4. 把 U 盘插到车机 USB 口，等 3~5 秒（300.12 等 5~10 秒）拔出（扇区邮箱盘：插 10 秒后拔回电脑，点「LVM 盘检查」看输出区）
 5. 状态栏出现「车机隧道 2200：已连通」后，点「进入 Root SSH」
 
 ### macOS
@@ -210,7 +240,11 @@ sudo .venv/bin/python make_usb.py --device /dev/rdiskN --yes --ips "192.168.x.y"
 .venv/bin/python lvm_usb.py --build --ips "192.168.x.y" --chip atom
 # 整盘写入 U 盘（会清空；需 root；--yes 确认）
 sudo .venv/bin/python lvm_usb.py --device /dev/rdiskN --ips "192.168.x.y" --yes
-# 只读检查该盘是不是 300.12 LVM 触发盘（blob / 代理 / REV_HOSTS / chip）
+# 300.12 扇区邮箱盘（免网络；Atom + 默认命令 == 交接包真车验证镜像 f699e1e5…）
+.venv/bin/python lvm_usb.py --build --chip atom --agent sector --out atom_mailbox.img
+# 邮箱盘上再预埋一条命令（id 自动 +1；改命令必须换 id）→ 插车 10 秒 → 拔回来看
+sudo .venv/bin/python lvm_usb.py --send-cmd "id; uname -a" /dev/rdiskN
+# 只读检查该盘是不是 300.12 LVM 触发盘（blob / 代理类型 / REV_HOSTS / chip / 邮箱输出区）
 .venv/bin/python lvm_usb.py --inspect /dev/diskN
 ```
 
@@ -360,8 +394,13 @@ EAP 的 `VAPI_autopilot=Enhanced` 在 AMD 300.12 上会触发 `CarConfigChangePr
 200.x 的 `REMOVE_CMD` 链不会 —— 只写末尾 N-2 那一个 512 字节扇区，「恢复 U 盘原扇区」可以还原（会先备份到 `.bak`）。
 **300.12 的 LVM 链会** —— 整盘写 128 MiB 镜像（读不出文件系统，需要重新格式化才能当普通 U 盘用）；所以它是单独一个按钮、写前弹确认，请用专用盘。
 
-**Q：300.12 车机该点哪个按钮？**
-①页 2b 区「制作 300.12 LVM 触发盘（整盘写）」。200.11 及以下还是「一键制作 U 盘并启动 SSH」。不确定固件版本就两个都试（互不干扰：LVM 盘整盘写，REMOVE_CMD 盘只动末扇区）。
+**Q：300.12 车机该点哪个按钮？200.11 呢？**
+看车机「软件 → 版本号」：**2026.26.300.12 → ①页 2b 区「制作 300.12 LVM 触发盘（整盘写）」**（会清空该 U 盘；芯片选 AMD 或 Atom，代理默认 SSH 反连，想免网络验证就选扇区邮箱）；**2026.26.200.11 及以下 → 2 区 + 3 区「一键制作 U 盘并启动 SSH」**（只写末扇区，不清盘）。
+同一支 U 盘不能两用：整盘写 128 MiB 会把末扇区的 `REMOVE_CMD` 载荷冲掉，而反过来 200.11 盘上也没有能被 `blkid` 认成 `LVM2_member` 的 LBA0。不确定固件就先在 300.12 的 2b 区选「扇区邮箱」盘（不动 PC 服务、插车 10 秒拔回来看 `--inspect` / 「LVM 盘检查」输出区有没有 `uid=0(root)`）来确认。
+
+**Q：macOS 上 300.12 写盘报「读不到设备几何信息（/dev/disk4）（进程 euid=0）」？**
+这不是权限问题（euid=0 说明提权成功），而是几何信息那一步没读到容量——旧版 `DiskWriter.geometry()` 只走 `open(/dev/diskN)+DKIOC ioctl` 一条路，盘被占 / 盘号变了 / open 被拒就整句失败。v1.1.10 起依次试三条路并把 errno 带出来：① `open` 双节点（`/dev/rdiskN` 与 `/dev/diskN`）+ `DKIOCGETBLOCKSIZE/BLOCKCOUNT`；② **IOKit 直接读 IOMedia 的 `Size`/`BlockSize`（不 open 设备节点，TCC 拒了 open 也能拿到容量）**；③ `diskutil info -plist`（`TotalSize`/`DeviceBlockSize`）。三路全挂才报错，并给出「节点在不在 / 是不是整盘 / 是不是分区或合成 APFS 容器 / 要不要刷新 U 盘」的排查文本。
+另外 GUI 在提权前会复核 `selectedDisk` 节点是否还在（拔出或重新枚举后 `/dev/disk4` 可能已变成另一台设备），不在就自动刷新列表并提示重选。诊断命令：`Contents/MacOS/RootSSH --write-probe /dev/diskN`（输出 euid / CDHash / 两条 open 路径 errno / `geom_source`=`ioctl|iokit|diskutil` / `geom_err` / `geom_total` / `geom_bps`）。
 
 **Q：②页的配置读出来是空的？**
 隧道未连通时回落到内置 `catalog.tsv`（320 项，只有默认值没有当前值）。连通后走 `car_config.py --dump` 读车机真实值。

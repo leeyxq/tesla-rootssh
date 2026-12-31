@@ -80,7 +80,9 @@ curl -s http://192.168.4.1/reset     # 清计数与事件环
 | `ran=true`（`ran_marker=76`=`'L'`） | 越界写命中 `cmd->filter`，LBA0 加载器已执行 | 成功。接下来是 LBA 131072 的 agent 在跑 |
 | `ran=false` 但 `writes>0` 且事件里有 `W lba=131329` | 该地址被写过但不是 `'L'` | 看 `/events` 的 `off/len` 确认是不是加载器 |
 
-`read_mda=true` + `ran=false` 是「芯片/偏移不匹配」的铁证，此时该看的不再是盘，而是 **pe 调参**：`pe49 = F − 0x230` 顺着 `cmd->filter` 偏移扫（社区 44 个候选在 Atom 上全不中，说明 Atom 的 `F` 不在这条线上），或者拿 Atom 的 `/usr/sbin/lvm` 在 QEMU 里量偏移。**其它失败形态（`reads=0`、`read_label=false`）跟芯片无关，别急着调 blob。**
+`read_mda=true` + `ran=false` 是「芯片/偏移不匹配」的铁证，此时该看的不再是盘，而是 **pe 调参**：`F = pe49 + 0x229`（atom 已真车验证：`pe49=0x69e17` → `F=0x6a040`；AMD B 是 `pe49=0x65e07` → `F=0x66030`，早期笔记写的「−0x230」是笔误）。Atom 的 `pe61` 比 AMD 大 24248、不是 16 的倍数，是独立自由度，不能拿 AMD 的 (F, A/B shift) 两轴模型外推。**其它失败形态（`reads=0`、`read_label=false`）跟芯片无关，别急着调 blob。**
+
+> **Atom + 300.12 已真车验证（2026.26.300.12 / `Linux ice 5.4.302-PLK` / Atom A3950）**：纯 U 盘就够，不需要 ESP32。同一份 `AGENT_SCRIPT`（1777 B）也放进了 U 盘版：`lvm_usb.py --build --chip atom --agent sector` = 扇区邮箱盘，LBA 131200 命令 / 131264 输出 / 131328 状态，与 gadget 的 `/cmd`、`/out`、`/stat` 是同一个脚本的两种载体（`lvm/sector_agent.sh` 与 sketch 里的 `R"AGENT(...)"` 逐字节相同，测试锁住）。
 
 `read_mda=true` 时的 `events` 里能看到 `R lba=8 len=…`、`R lba=20 …` 这类解析轨迹；`read_other=true` 说明读过了 10752 字节（进了脚本区）。
 
@@ -92,7 +94,7 @@ curl -s http://192.168.4.1/reset     # 清计数与事件环
 | 芯片切换 | `--chip amd|atom`（生成时选） | `G_CHIP_ATOM`（编译时选） |
 | 车机回写 | LBA 131329 = `'L'`（`--inspect` 的 `ran` 字段 / `LvmDisk.Inspect` 的提示） | `ran` / `ran_marker` 实时遥测 |
 | 诊断粒度 | 命中 / 没命中 | 枚举 → label → mda → 命中，逐段 |
-| 拿到 root 后 | 走 revwatch 反连（`REV_HOSTS`） | `/cmd` 命令通道（不必先通 SSH） |
+| 拿到 root 后 | `--agent ssh` 走 revwatch 反连；`--agent sector` 走扇区邮箱（131200 命令 / 131264 输出），与 gadget 同一个 `AGENT_SCRIPT` | `/cmd` 命令通道（同一份脚本，不必先通 SSH） |
 
 两者 blob 完全相同（`usb_blob_atom.h` 与 `blob_for_chip("atom")` 逐字节一致），可以互相验证：gadget 上 `read_mda=true, ran=false` 说明 U 盘那份 Atom 镜像也不会有反应；反过来 U 盘插完读出 `ran=true` 说明 gadget 的 Atom blob 对。
 

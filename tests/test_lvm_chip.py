@@ -2,10 +2,10 @@
 """300.12 LVM 触发链：AMD / Atom 两套芯片的 pe 调参与 CRC 重算。
 
 Atom（Intel MCU2）的 lvm2 与 AMD 同一版本但堆布局不同，元数据里 4 个
-stripe extent 必须调参（pe49/pe55/pe59/pe61，见社区 issue #24）。这里锁住：
+stripe extent 必须调参（pe49/pe55/pe59/pe61；Atom 的一整套值已由 2026.26.300.12 真车验证）。这里锁住：
   - AMD 原厂 blob 不变（sha 2c04da17…）
   - Atom blob = AMD blob 改 4 个数 + 重算 mda_header 与 raw_locn 两处 CRC
-  - 复算出的 Atom blob 与社区调参候选同构（只动文本数字与 CRC）
+  - 复算出的 Atom blob 只动文本里的 4 个数字与两处 CRC
 """
 import hashlib
 import os
@@ -55,7 +55,7 @@ class TestLvmChip(unittest.TestCase):
         j = text.index("]", i)
         ents = re.findall(r'"(pv\d+)",\s*(\d+)', text[i:j])
         got = tuple(int(ents[k][1]) for k in L.PE59_SLOTS)
-        # pe49 = 0x69c77 + 0x1a0 = 0x69e17 = 433687（社区实测 Atom 值）
+        # pe49 = 0x69c77 + 0x1a0 = 0x69e17 = 433687（真车验证 Atom 值）
         self.assertEqual(got[0], 0x69C77 + 0x1A0)
         self.assertEqual(got[0], 433687)
         self.assertEqual(got[1], 0xFFEE4F4)
@@ -104,7 +104,8 @@ class TestLvmChip(unittest.TestCase):
             L.retune_blob(good, (433687, 268362996))
 
     def test_parity_mac_win(self):
-        for rel in ("lvm_usb.py", "lvm/B_66030_blob.bin", "lvm/ssh_agent.sh"):
+        for rel in ("lvm_usb.py", "lvm/B_66030_blob.bin", "lvm/ssh_agent.sh",
+                    "lvm/sector_agent.sh"):
             with open(os.path.join(MAC_DIR, rel), "rb") as a, \
                     open(os.path.join(ROOT, "win", "scripts", rel), "rb") as b:
                 self.assertEqual(a.read(), b.read(), "mismatch in " + rel)
@@ -153,6 +154,146 @@ class TestEsp32Gadget(unittest.TestCase):
     def test_ran_marker_constants(self):
         self.assertEqual(L.RAN_MARK_LBA * 512, 131329 * 512)
         self.assertEqual(L.RAN_MARK, ord("L"))
+
+
+class TestSectorMailbox(unittest.TestCase):
+    """扇区邮箱盘面（300.12 Atom 交接包真车验证的 f699e1e5…）：LBA 131072 = AGENT_SCRIPT 1777 B，
+    LBA 131200 = 预埋命令，LBA 131264 输出、131328 状态、131329 'L'、131400..131448 调试标志。"""
+
+    VERIFIED_IMG_SHA = "f699e1e53feee2485cab3c51e29decd8df52e02e3d9abf17a56ded08a7ae0355"
+
+    def test_sector_agent_is_ino_script(self):
+        """lvm/sector_agent.sh 与 esp32 sketch 内嵌的 AGENT_SCRIPT 逐字节一致（同一份 rapRabbit 脚本）。"""
+        ag = L.load_sector_agent()
+        self.assertEqual(len(ag), 1777)
+        self.assertEqual(ag, L.load_sector_agent())
+        ino = os.path.join(ROOT, "esp32", "lvm_gadget", "lvm_gadget.ino")
+        with open(ino, encoding="utf-8") as f:
+            src = f.read()
+        s = src.index('R"AGENT(') + len('R"AGENT(')
+        e = src.index(')AGENT"', s)
+        self.assertEqual(ag, src[s:e].encode("utf-8"))
+
+    def test_atom_sector_image_matches_verified_package(self):
+        """Atom + sector + 默认命令 `id; uname -a` == 交接包真车已验证镜像 f699e1e5…（逐字节）。"""
+        raw, ag = L.build_sector_image("", 2222, "atom")
+        self.assertEqual(len(raw), L.IMG_SIZE)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), self.VERIFIED_IMG_SHA)
+        self.assertEqual(raw[:L.BLOB_BYTES], L.blob_for_chip("atom"))
+        self.assertEqual(raw[L.AGENT_LBA * 512:L.AGENT_LBA * 512 + 1777], ag)
+        # 其余全零（除了预埋命令扇区 131200）
+        nz = [i for i in range(L.IMG_SIZE // 512) if any(raw[i * 512:(i + 1) * 512])]
+        self.assertEqual(nz, [0, 1] + list(range(8, 21)) + [131072, 131073, 131074, 131075, 131200])
+        self.assertTrue(raw[L.CMD_LBA * 512:].startswith(b"1\nid; uname -a"))
+
+    def test_build_image_agent_mode_dispatch(self):
+        raw_s, ag_s = L.build_image("10.0.0.5", 2222, "atom", "sector")
+        self.assertEqual(ag_s, L.load_sector_agent())
+        self.assertEqual(L.agent_kind(ag_s), "sector")
+        raw_ssh, ag_ssh = L.build_image("10.0.0.5", 2222, "amd")
+        self.assertEqual(L.agent_kind(ag_ssh), "ssh")
+        self.assertIn(b'REV_HOSTS="10.0.0.5"', ag_ssh)
+        with self.assertRaises(ValueError):
+            L.build_image("10.0.0.5", 2222, "amd", "nope")
+        # sector 模式下 hosts/port 不影响盘面（邮箱不需要网络）
+        raw2, _ = L.build_image("9.9.9.9", 3333, "atom", "sector")
+        self.assertEqual(raw_s, raw2)
+
+    def test_trigger_cmd_fits_and_shrinks(self):
+        c = L.trigger_cmd(["10.0.0.1"])
+        self.assertIn("for H in 10.0.0.1; do curl", c)
+        self.assertNotIn("/bin/sh -c", c)
+        self.assertLessEqual(len(c.encode()), 510)
+        many = ["10.%d.%d.%d" % (i, i, i) for i in range(40)]
+        c2 = L.trigger_cmd(many)
+        self.assertLessEqual(len(c2.encode()), 510)
+        with self.assertRaises(ValueError):
+            L.trigger_cmd([])
+
+    def test_send_cmd_rejects_too_long(self):
+        raw = bytearray(L.IMG_SIZE)
+        with self.assertRaises(ValueError):
+            L._put_cmd(raw, "x" * 600)
+        L._put_cmd(raw, "id", 7)
+        self.assertTrue(bytes(raw[L.CMD_LBA * 512:]).startswith(b"7\nid"))
+
+
+class TestUiRouting(unittest.TestCase):
+    """①页文案与下拉：mac / win 两边都写死 200.11 与 300.12 的分流，且 2b 有「代理」选 sector。"""
+
+    def _read(self, rel):
+        with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+            return f.read()
+
+    def test_mac_ui_has_routing_and_agent(self):
+        sw = self._read("mac/app/RootSSH/main.swift")
+        self.assertIn("2. 200.11 及以下车机 · REMOVE_CMD 盘", sw)
+        self.assertIn("2b. 300.12 车机 · LVM 触发盘", sw)
+        self.assertIn("2026.26.200.11 及以下", sw)
+        self.assertIn("2026.26.300.12", sw)
+        self.assertIn('@Published var lvmAgent = "ssh"', sw)
+        self.assertIn('["--agent", "sector"]', sw)
+        self.assertIn('["--agent", "sector", "--trigger"]', sw)
+        self.assertIn("扇区邮箱（预埋 id; uname -a，免网络）", sw)
+        self.assertIn("root_confirmed", sw)
+        self.assertNotIn("2. 专用 U 盘（只写末尾 N-2 扇区", sw)
+
+    def test_win_ui_has_routing_and_agent(self):
+        cs = self._read("win/PageHome.cs")
+        self.assertIn("2. 200.11 及以下车机 · REMOVE_CMD 盘", cs)
+        self.assertIn("2b. 300.12 车机 · LVM 触发盘", cs)
+        self.assertIn("2026.26.200.11 及以下", cs)
+        self.assertIn("扇区邮箱（预埋 id; uname -a，免网络）", cs)
+        self.assertIn('--agent sector', cs)
+        self.assertIn('--agent sector --trigger', cs)
+        self.assertIn("lvmAgent.Items.Add", cs)
+        self.assertNotIn("2. 专用 U 盘（只写末尾 N-2 扇区", cs)
+
+    def test_win_inspect_reads_mailbox(self):
+        cs = self._read("win/LvmDisk.cs")
+        self.assertIn("skip=131200", cs)
+        self.assertIn("131200L * 512", cs)
+        self.assertIn("131264L * 512", cs)
+        self.assertIn("131328L * 512", cs)
+        self.assertIn("uid=0(root)", cs)
+        self.assertIn("ROOT CONFIRMED", cs)
+
+    def test_mac_disk_writer_geometry_three_paths(self):
+        """「读不到设备几何信息（/dev/disk4）euid=0」：geometry 现在 ioctl 双节点 → IOKit → diskutil
+        三条路 + errno 诊断，且写前先复核设备节点还在不在。"""
+        sw = self._read("mac/app/RootSSH/DiskWriter.swift")
+        self.assertIn("import IOKit", sw)
+        self.assertIn("static func geometryDiag", sw)
+        self.assertIn("IOBSDNameMatching", sw)
+        self.assertIn("IORegistryEntryCreateCFProperty", sw)
+        self.assertIn('"Size" as CFString', sw)
+        self.assertIn('"BlockSize" as CFString', sw)
+        self.assertIn("static func diskutilGeometry", sw)
+        self.assertIn("static func geometryWithUnmount", sw)
+        self.assertIn("static func geometryHint", sw)
+        self.assertIn("geometryErrText", sw)
+        self.assertIn("source: \"ioctl\"", sw)
+        self.assertIn("source: \"iokit\"", sw)
+        self.assertIn("source: \"diskutil\"", sw)
+        # 原来的裸一句报错不能再出现（必须带诊断）
+        self.assertNotIn('msg = "读不到设备几何信息（\(dev)）"; return done()', sw)
+        msw = self._read("mac/app/RootSSH/main.swift")
+        self.assertIn("--write-probe", msw)
+        self.assertIn("geom_source", msw)
+        self.assertIn("geom_err", msw)
+        self.assertIn("geom_total", msw)
+        # 提权前复核 selectedDisk 节点还在（盘号重新枚举）
+        self.assertIn("FileManager.default.fileExists(atPath: selectedDisk)", msw)
+
+    def test_readme_routes_and_atom_verified(self):
+        md = self._read("README.md")
+        self.assertIn("200.11 及以下 → REMOVE_CMD 盘；300.12 → LVM 触发盘", md)
+        self.assertIn("f699e1e53feee2485cab3c51e29decd8df52e02e3d9abf17a56ded08a7ae0355", md)
+        self.assertIn("0x6a040", md)
+        self.assertIn("读不到设备几何信息", md)
+        self.assertIn("iokit", md)
+        self.assertIn("pe49 + 0x229", md)
+        self.assertNotIn("F − 0x230` 顺着", md)
 
 
 if __name__ == "__main__":
