@@ -8,11 +8,13 @@ namespace TeslaRootSSH;
 
 // Only consumes the most recent desktop read. Timers never contact the vehicle.
 internal sealed record ConfigRow(string key, string kind, string module, string desc,
-                                 string def, string? current);
+                                 string def, string? current, bool LiveMissing = false);
 
 internal sealed record ConfigSnapshot(List<ConfigRow> Rows, string State, DateTimeOffset CheckedAt)
 {
     public int Received { get; } = Rows.Count(row => row.current != null);
+    // 车机 ldvs 中不存在的键：当前值回落为 catalog 默认值，必须与实测值区分显示。
+    public int LiveMissing { get; } = Rows.Count(row => row.LiveMissing);
 
     public static ConfigSnapshot Parse(string json)
     {
@@ -26,8 +28,10 @@ internal sealed record ConfigSnapshot(List<ConfigRow> Rows, string State, DateTi
         {
             string Field(string name) => item.GetProperty(name).GetString() ?? "";
             var value = Field("current");
+            bool liveMissing = item.TryGetProperty("live_missing", out var lm) && lm.ValueKind == JsonValueKind.True;
             rows.Add(new ConfigRow(Field("key"), Field("kind"), Field("module"),
-                Field("desc"), Field("default"), measured && value.Length > 0 ? value : null));
+                Field("desc"), Field("default"), measured && value.Length > 0 && !liveMissing ? value : null,
+                liveMissing));
         }
         return new ConfigSnapshot(rows, state, checkedAt);
     }
@@ -66,7 +70,8 @@ internal sealed record ConfigSnapshot(List<ConfigRow> Rows, string State, DateTi
         };
         var last = lastSuccess?.ToLocalTime().ToString("HH:mm:ss") ?? "暂无";
         var stale = Received > 0 && (now - CheckedAt).TotalSeconds >= 60 ? "  ·  快照已过期，请重新读取" : "";
-        return $"{label}  ·  实读 {Received}/{Rows.Count}  ·  未读取 {Rows.Count - Received}  ·  最近成功 {last}{stale}";
+        var missing = LiveMissing > 0 ? $"  ·  本构建无 {LiveMissing} 项（显示默认值）" : "";
+        return $"{label}  ·  实读 {Received}/{Rows.Count}  ·  未读取 {Rows.Count - Received}{missing}  ·  最近成功 {last}{stale}";
     }
 }
 

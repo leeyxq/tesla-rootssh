@@ -36,8 +36,10 @@ mkdir -p "$SCRIPTS"
 cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
    usbdisk.py netinfo.py make_fixip.py make_usb.py car_config.py ../shared/config_snapshot.py catalog.tsv \
    mcu_mod.py qtcarserver.py car_patch.py tesla_groups.py \
-   sr_enhance.py lane_smooth_data.py eap_mod.py restore.py trs_state.py "$SCRIPTS/"
+   sr_enhance.py lane_smooth_data.py eap_mod.py restore.py trs_state.py \
+   lvm_usb.py "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
+cp -R lvm "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."
 # 应用运行时用的是系统 /usr/bin/python3（见 main.swift Paths.python），_vendor 里的

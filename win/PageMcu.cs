@@ -76,23 +76,24 @@ internal static class PageMcu
         var output = OutBox(new Point(0, 224), 1044, 90, true); pa.Controls.Add(output);
 
         // ═══════════════ B. 库补丁组 ═══════════════
+        var groupList = LoadGroups();
         var gb = MakeGroup("B. 库补丁组（GUI / VAPI / Utils + 服务桩）", ref y); Add(gb);
-        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 60 + 7 * 74 + 150 };
+        var pb = new Panel { Location = new Point(8, 20), Width = 1060, Height = 200 };
         gb.Controls.Add(pb);
-        // MakeGroup 默认 330 高只够 3 行（老 bug，5 组时也只显示 3 行）→ 按内容撑开
-        gb.Height = 20 + pb.Height + 12;
-        y += (gb.Height - 330);
 
-        var subB = Ui.Sub1("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），所以各自启用 / 回滚互不影响；"
-                         + "每次下发都是绝对目标字节，下发前先核对原版字节，不符即中止。");
+        var subB = Ui.Sub1("六组共用 /home/tesla/car-menu/libGUI.patch 等副本（偏移互不重叠，各自启用 / 回滚互不影响）；"
+                         + "每次下发都是绝对目标字节并先核对原版字节，不符即中止；"
+                         + "fsd-cn 下无法 100% 确认的条目安全跳过并在结果中列出。");
         subB.Location = new Point(0, 0); subB.MaximumSize = new Size(1040, 0); pb.Controls.Add(subB);
+        int subBH = subB.PreferredHeight;
+        int bStatusY = subBH + 8;
 
-        var bCgStatus = Ui.Btn("读取现状", 100); bCgStatus.Location = new Point(0, 40); pb.Controls.Add(bCgStatus);
-        var cgSpin = Spin(112, 48); pb.Controls.Add(cgSpin);
+        var bCgStatus = Ui.Btn("读取现状", 100); bCgStatus.Location = new Point(0, bStatusY); pb.Controls.Add(bCgStatus);
+        var cgSpin = Spin(112, bStatusY + 8); pb.Controls.Add(cgSpin);
 
         var rows = new List<GroupRow>();
-        int ry = 80;
-        foreach (var (id, title, desc) in GroupSeed())
+        int ry = bStatusY + 40;
+        foreach (var (id, title, desc) in groupList)
         {
             var row = new GroupRow { Id = id, Title = title, Desc = desc };
             row.Row = new Panel { Location = new Point(0, ry), Width = 1044, Height = 70 };
@@ -118,6 +119,9 @@ internal static class PageMcu
                 MaximumSize = new Size(760, 0)
             };
             row.Row.Controls.Add(d);
+            // 长文案折行时按实际 PreferredHeight 撑开行高，避免末行贴近/压住分割线
+            int rh = Math.Max(70, 24 + d.PreferredHeight + 10);
+            row.Row.Height = rh;
 
             row.State = new Label
             {
@@ -131,52 +135,65 @@ internal static class PageMcu
 
             var sep = new Panel
             {
-                Location = new Point(0, 66), Width = 1044, Height = 1,
+                Location = new Point(0, rh - 4), Width = 1044, Height = 1,
                 BackColor = Color.FromArgb(52, 54, 60)
             };
             row.Row.Controls.Add(sep);
 
             pb.Controls.Add(row.Row);
             rows.Add(row);
-            ry += 74;
+            ry += rh + 4;
         }
 
         var cgOut = OutBox(new Point(0, ry + 6), 1044, 130, true);
         pb.Controls.Add(cgOut);
+        // 文案行数 + 组数决定实际高度，动态撑开避免纵向遮挡
+        pb.Height = ry + 6 + 130 + 14;
+        gb.Height = 20 + pb.Height + 12;
+        y += (gb.Height - 330);
 
         // ═══════════════ C. SR 显示增强 ═══════════════
         var gc = MakeGroup("C. SR 显示增强（libApVizGodot + ap_visualization）", ref y); Add(gc);
-        var pc = new Panel { Location = new Point(8, 20), Width = 1060, Height = 260 };
+        var pc = new Panel { Location = new Point(8, 20), Width = 1060, Height = 360 };
         gc.Controls.Add(pc);
 
         var subC = Ui.Sub1("原理：libApVizGodot 打 18 处 dd 补丁 + 10 处 hook + 注入 lane_smooth 代码页（车道灰底稳定、"
                          + "标线平滑淡入淡出），ap_visualization.zip 改 shader 与三套配色（Type 4 横线修正）。"
                          + "在车机上原地构建（只回传 ELF 头 8 KB + zip 条目，几十 KB），apviz 全程照常跑，"
-                         + "仅最后换挂载那几秒是停的。路口鸟瞰另打 3 块代码（0x141b10 决策块 + 两处跳板）。");
+                         + "仅最后换挂载那几秒是停的。路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板）；"
+                          + "fsd-cn 构建自动安全跳过路口鸟瞰（junc_supported=false），其余 SR 增强照常生效。");
         subC.Location = new Point(0, 0); subC.MaximumSize = new Size(1040, 0); pc.Controls.Add(subC);
+        int cTop = subC.PreferredHeight + 8;
 
-        var sLib = Chip("lib 已挂载", 0, 40); pc.Controls.Add(sLib);
-        var sZip = Chip("zip 已挂载", 110, 40); pc.Controls.Add(sZip);
-        var sSvc = Chip("apviz 运行中", 220, 40); pc.Controls.Add(sSvc);
-        var sXpin = Chip("xpin 已关", 340, 40); pc.Controls.Add(sXpin);
-        var sJunc = Chip("路口鸟瞰", 460, 40); pc.Controls.Add(sJunc);
+        var sLib = Chip("lib 已挂载", 0, cTop); pc.Controls.Add(sLib);
+        var sZip = Chip("zip 已挂载", 110, cTop); pc.Controls.Add(sZip);
+        var sSvc = Chip("apviz 运行中", 220, cTop); pc.Controls.Add(sSvc);
+        var sXpin = Chip("xpin 已关", 340, cTop); pc.Controls.Add(sXpin);
+        var sJunc = Chip("路口鸟瞰", 460, cTop); pc.Controls.Add(sJunc);
 
-        var sideLabel = Ui.Text("路口鸟瞰门限"); sideLabel.Location = new Point(560, 40); pc.Controls.Add(sideLabel);
+        int cRowY = cTop + 30;
+        var sideLabel = Ui.Text("路口鸟瞰门限"); sideLabel.Location = new Point(0, cRowY); pc.Controls.Add(sideLabel);
         var sideBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 130,
-            Location = new Point(664, 38), BackColor = Color.FromArgb(58, 60, 66), ForeColor = Color.White,
+            Location = new Point(110, cRowY - 3), BackColor = Color.FromArgb(58, 60, 66), ForeColor = Color.White,
             FlatStyle = FlatStyle.Flat };
         sideBox.Items.AddRange(new object[] { "关闭", "≥ 2 条", "≥ 3 条" });
         sideBox.SelectedIndex = 1;
         pc.Controls.Add(sideBox);
         var sideHint = Ui.Sub1("左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）");
-        sideHint.Location = new Point(560, 70); pc.Controls.Add(sideHint);
+        sideHint.Location = new Point(260, cRowY); sideHint.MaximumSize = new Size(780, 0); pc.Controls.Add(sideHint);
+        const string sideHintDefault = "左右车道数之和达该值、且停止线距离 0~25 m 时自动切 SR 鸟瞰视角（pose 0x13）";
 
-        var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, 78); pc.Controls.Add(bSrRefresh);
-        var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, 78); pc.Controls.Add(bSrApply);
-        var bSrRevert = Ui.Btn("回滚到原版", 110); bSrRevert.Location = new Point(266, 78); pc.Controls.Add(bSrRevert);
-        var cSpin = Spin(386, 86); pc.Controls.Add(cSpin);
+        // 预留两行提示高度，避免 sideHint 换行后遮挡按钮
+        int cBtnY = cRowY + 42;
+        var bSrRefresh = Ui.Btn("读取现状", 100); bSrRefresh.Location = new Point(0, cBtnY); pc.Controls.Add(bSrRefresh);
+        var bSrApply = Ui.Primary("一键启用 SR 增强", 150); bSrApply.Location = new Point(108, cBtnY); pc.Controls.Add(bSrApply);
+        var bSrRevert = Ui.Btn("回滚到原版", 110); bSrRevert.Location = new Point(266, cBtnY); pc.Controls.Add(bSrRevert);
+        var cSpin = Spin(386, cBtnY + 8); pc.Controls.Add(cSpin);
 
-        var srOut = OutBox(new Point(0, 120), 1044, 120, true); pc.Controls.Add(srOut);
+        var srOut = OutBox(new Point(0, cBtnY + 42), 1044, 120, true); pc.Controls.Add(srOut);
+        pc.Height = cBtnY + 42 + 120 + 12;
+        gc.Height = 20 + pc.Height + 12;
+        y += (gc.Height - 330);
 
         // ═══════════════ D. EAP 无模块（sdv 开关法） ═══════════════
         var gd = MakeGroup("D. EAP 无模块（sdv 开关法）", ref y); Add(gd);
@@ -193,6 +210,7 @@ internal static class PageMcu
         var dHook = Chip("开机自启", 290, 40); pd.Controls.Add(dHook);
         var dSummon = Chip("召唤就绪", 390, 40); pd.Controls.Add(dSummon);
         var dAutopark = Chip("自动泊车", 500, 40); pd.Controls.Add(dAutopark);
+        var dGaveup = Chip("VAPI 被抹回·已停写", 610, 40); pd.Controls.Add(dGaveup); dGaveup.Visible = false;
 
         var bEapRefresh = Ui.Btn("读取现状", 100); bEapRefresh.Location = new Point(0, 78); pd.Controls.Add(bEapRefresh);
         var bEapApply = Ui.Primary("启用 EAP", 110); bEapApply.Location = new Point(108, 78); pd.Controls.Add(bEapApply);
@@ -231,19 +249,20 @@ internal static class PageMcu
 
         static void Show(TextBox tb, string s) => tb.Text = s.Replace("\r\n", "\n").Replace("\n", "\r\n");
 
-        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bWf, bWfRevert, bLive, bLiveRevert, bNf, bNfRevert };
+        var bsA = new[] { bStatus, bApply, bRevert, bLocate, bLive, bLiveRevert, bWf, bWfRevert, bNf, bNfRevert };
         var bsB = new[] { bCgStatus };
         var bsC = new[] { bSrRefresh, bSrApply, bSrRevert };
         var bsD = new[] { bEapRefresh, bEapApply, bEapRevert };
         var bsE = new[] { bRestoreStat, bRestore };
 
         // ── D. EAP
-        async Task RunEap(string arg, string busyText)
+        async Task<string> RunEap(string arg, string busyText, bool updateOutput = true, int timeoutMs = 120000)
         {
             SetBusy(bsD, eSpin, true);
-            Show(eapOut, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("eap_mod.py", arg));
-            Show(eapOut, Friendly(o));
+            if (updateOutput) Show(eapOut, busyText);
+            var (rc, o) = await Task.Run(() => Backend.RunPython("eap_mod.py", arg, timeoutMs));
+            string text = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            if (updateOutput) Show(eapOut, text);
             if (arg == "--status")
             {
                 var fl = Flags(o);
@@ -254,47 +273,55 @@ internal static class PageMcu
                     ChipSet(dHook, "开机自启", fl.GetValueOrDefault("eap_hook"));
                     ChipSet(dSummon, "召唤就绪", fl.GetValueOrDefault("eap_summon"));
                     ChipSet(dAutopark, "自动泊车", fl.GetValueOrDefault("eap_autopark"));
+                    bool gaveup = fl.GetValueOrDefault("eap_vapi_gaveup");
+                    dGaveup.Visible = gaveup;
+                    if (gaveup)
+                    {
+                        dGaveup.Text = "⚠ VAPI 被抹回·已停写（防重启循环）";
+                        dGaveup.ForeColor = Color.FromArgb(230, 160, 60);
+                        dGaveup.BackColor = Color.FromArgb(60, 46, 30);
+                    }
                 }
             }
             SetBusy(bsD, eSpin, false);
+            return text;
         }
 
         bEapRefresh.Click += async (s, e) => await RunEap("--status", "正在读取 EAP 状态…");
-        bEapApply.Click += async (s, e) => { await RunEap("--apply", "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…"); await RunEap("--status", "刷新状态…"); };
+        bEapApply.Click += async (s, e) =>
+        {
+            string res = await RunEap("--apply", "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…", true, 300000);
+            await RunEap("--status", "刷新状态…", false);
+            Show(eapOut, res);
+        };
         bEapRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认停用 EAP keepalive 并还原原始开关值？", "回滚确认",
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunEap("--revert", "正在停用并还原…");
-            await RunEap("--status", "刷新状态…");
+            string res = await RunEap("--revert", "正在停用并还原…", true, 300000);
+            await RunEap("--status", "刷新状态…", false);
+            Show(eapOut, res);
         };
 
         // ── E. 一键恢复
-        async Task RunRestore(string arg, string busyText)
+        async Task RunRestore(string arg, string busyText, int timeoutMs = 120000)
         {
             SetBusy(bsE, rSpin, true);
             Show(restoreOut, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("restore.py", arg));
+            var (rc, o) = await Task.Run(() => Backend.RunPython("restore.py", arg, timeoutMs));
+            _ = rc;
             Show(restoreOut, arg == "--status" ? RestoreText(o) : Friendly(o));
             SetBusy(bsE, rSpin, false);
         }
 
-        bRestoreStat.Click += async (s, e) => await RunRestore("--status", "正在读取已安装记录…");
-        bRestore.Click += async (s, e) =>
-        {
-            await RunRestore("--restore", "正在按记录重放已装补丁（bind-mount / 库补丁 / SR / EAP）…");
-            await RunA("--status", "刷新状态…");
-        };
-
         // ── A
-        async Task RunA(string arg, string busyText, string? keepPrev = null)
+        async Task<string> RunA(string arg, string busyText, bool updateOutput = true, int timeoutMs = 120000)
         {
             SetBusy(bsA, spin, true);
-            Show(output, busyText);
-            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg));
-            Show(output, rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o));
-            if (arg == "--status" && keepPrev != null)
-                Show(output, keepPrev.TrimEnd() + "\r\n\r\n──── 状态 ────\r\n" + output.Text);
+            if (updateOutput) Show(output, busyText);
+            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", arg, timeoutMs));
+            string text = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            if (updateOutput) Show(output, text);
             if (arg == "--status")
             {
                 var flags = Flags(o);
@@ -306,8 +333,8 @@ internal static class PageMcu
                     ChipSet(chipFlag, "标志文件", flags.GetValueOrDefault("flag_file"));
                     ChipSet(chipGui, "GUI 守卫", flags.GetValueOrDefault("gui_guarded"));
                     ChipSet(chipLive, "实时哨兵", flags.GetValueOrDefault("live_ready"));
-                    ChipSet(chipWf, "能力全放开", flags.GetValueOrDefault("webcam_full_ready"));
                     ChipSet(chipNf, "不闪灯", flags.GetValueOrDefault("noflash_ready"));
+                    ChipSet(chipWf, "能力全放开", flags.GetValueOrDefault("webcam_full_ready"));
 
                     // 实时哨兵未就绪时，直接标出是哪一半没满足（run 未去门控挂载 / 摄像头开关没打开）
                     bool gated = flags.GetValueOrDefault("live_gated_off");
@@ -321,57 +348,86 @@ internal static class PageMcu
                     {
                         liveInfo.Text = $"run 挂载:{(gated ? "是" : "否")}  摄像头开关:{(cam ? "是" : "否")}";
                         liveInfo.ForeColor = Color.FromArgb(230, 160, 60);
-                        Show(output, output.Text + "\r\n\r\n实时哨兵未就绪：" + (gated
-                            ? "hermes-livestream run 已挂载，但 GUI_mobileCameraAccessEnabled 没读到 true，重试点「实时哨兵」。"
-                            : "hermes-livestream run 还没去门控挂载 —— 点「实时哨兵」或「一键启用」（成功后会自动刷新状态）。"));
+                        if (updateOutput)
+                        {
+                            Show(output, output.Text + "\r\n\r\n实时哨兵未就绪：" + (gated
+                                ? "hermes-livestream run 已挂载，但 GUI_mobileCameraAccessEnabled 没读到 true，重试点「实时哨兵」。"
+                                : "hermes-livestream run 还没去门控挂载 —— 点「实时哨兵」或「一键启用」（成功后会自动刷新状态）。"));
+                        }
                     }
                 }
             }
             SetBusy(bsA, spin, false);
+            return text;
         }
 
         bStatus.Click += async (s, e) => await RunA("--status", "正在读取车机状态…");
-        bApply.Click += async (s, e) => { await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bApply.Click += async (s, e) =>
+        {
+            string res = await RunA("--apply", "正在打补丁并重启 QtCarServer / qtcar，约 40 秒…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
         bRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚哨兵回放？将还原 GUI 补丁、卸载 bind-mount、删除补丁与标志文件、恢复 xpin 并重启用原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunA("--revert", "正在回滚…");
-            var prev = output.Text;
-            await RunA("--status", "刷新状态…", prev);
+            string res = await RunA("--revert", "正在回滚…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
         };
-        bLive.Click += async (s, e) => { await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
-        bLiveRevert.Click += async (s, e) => { await RunA("--live-revert", "正在回滚实时画面…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
-        bWf.Click += async (s, e) => { await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bLive.Click += async (s, e) =>
+        {
+            string res = await RunA("--live", "正在开启实时画面（hermes-livestream 去门控）…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
+        bLiveRevert.Click += async (s, e) =>
+        {
+            string res = await RunA("--live-revert", "正在回滚实时画面…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
+        bWf.Click += async (s, e) =>
+        {
+            string res = await RunA("--webcam-full", "正在按符号名放开三库能力函数并重启，约 30~60 秒…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
         bWfRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚「能力全放开」？将卸载三库挂载、删副本、恢复 xpin 并重启原版。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunA("--webcam-full-revert", "正在回滚全放开…");
-            var prev2 = output.Text;
-            await RunA("--status", "刷新状态…", prev2);
+            string res = await RunA("--webcam-full-revert", "正在回滚全放开…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
         };
-        bNf.Click += async (s, e) => { await RunA("--noflash", "正在短路 headlightTimerTick 入口并重启 QtCarServer…"); var prev = output.Text; await RunA("--status", "刷新状态…", prev); };
+        bNf.Click += async (s, e) =>
+        {
+            string res = await RunA("--noflash", "正在短路 headlightTimerTick 入口并重启 QtCarServer…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
+        };
         bNfRevert.Click += async (s, e) =>
         {
             if (MessageBox.Show("确认回滚「不闪灯」？将把 headlightTimerTick 入口还原成原厂字节（A 区 / 能力全放开 还在用时保留副本）。",
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
-            await RunA("--noflash-revert", "正在回滚不闪灯…");
-            var prev = output.Text;
-            await RunA("--status", "刷新状态…", prev);
+            string res = await RunA("--noflash-revert", "正在回滚不闪灯…", true, 300000);
+            await RunA("--status", "刷新状态…", false);
+            Show(output, res);
         };
         bLocate.Click += async (s, e) =>
         {
             SetBusy(bsA, spin, true);
             locateBox.Visible = true;
             Show(locateBox, "正在从车机拉取 QtCarServer 并定位偏移…");
-            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", "--locate"));
+            var (rc, o) = await Task.Run(() => Backend.RunPython("mcu_mod.py", "--locate", 300000));
             _ = rc;
             Show(locateBox, LocateText(o));
             SetBusy(bsA, spin, false);
         };
 
-        // ── B（组清单写死在 GroupSeed，状态/结果由 JSON 回填）
+        // ── B（组清单优先从 car_patch.py --list 加载，状态/结果由 JSON 回填）
         void ApplyRowState(string id, string state)
         {
             foreach (var r in rows)
@@ -385,19 +441,20 @@ internal static class PageMcu
             }
         }
 
-        async void RefreshCg()
+        async Task RefreshCg(bool updateOutput = true)
         {
             SetBusy(bsB, cgSpin, true);
-            Show(cgOut, "正在读取各组补丁状态…");
+            if (updateOutput) Show(cgOut, "正在读取各组补丁状态…");
             var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--status"));
-            Show(cgOut, Friendly(o));
+            _ = rc;
+            if (updateOutput) Show(cgOut, Friendly(o));
             var groups = GroupStates(o);
             if (groups != null)
                 foreach (var kv in groups) ApplyRowState(kv.Key, kv.Value);
             SetBusy(bsB, cgSpin, false);
         }
 
-        bCgStatus.Click += (s, e) => RefreshCg();
+        bCgStatus.Click += async (s, e) => await RefreshCg(true);
 
         foreach (var r in rows)
         {
@@ -406,10 +463,11 @@ internal static class PageMcu
             {
                 SetBusy(bsB, cgSpin, true);
                 Show(cgOut, "正在启用 " + row.Title + "（打补丁 + bind-mount + 重启服务）…");
-                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--apply --id " + row.Id));
-                Show(cgOut, Friendly(o));
-                SetBusy(bsB, cgSpin, false);
-                RefreshCg();
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--apply --id " + row.Id, 300000));
+                string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+                Show(cgOut, res);
+                await RefreshCg(false);
+                Show(cgOut, res);
             };
             row.Revert.Click += async (s, e) =>
             {
@@ -417,20 +475,22 @@ internal static class PageMcu
                         "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
                 SetBusy(bsB, cgSpin, true);
                 Show(cgOut, "正在回滚 " + row.Title + "…");
-                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--revert --id " + row.Id));
-                Show(cgOut, Friendly(o));
-                SetBusy(bsB, cgSpin, false);
-                RefreshCg();
+                var (rc, o) = await Task.Run(() => Backend.RunPython("car_patch.py", "--revert --id " + row.Id, 300000));
+                string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+                Show(cgOut, res);
+                await RefreshCg(false);
+                Show(cgOut, res);
             };
         }
 
         // ── C
-        async void RefreshSr()
+        async Task RefreshSr(bool updateOutput = true)
         {
             SetBusy(bsC, cSpin, true);
-            Show(srOut, "正在读取 SR 增强状态…");
+            if (updateOutput) Show(srOut, "正在读取 SR 增强状态…");
             var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--status"));
-            Show(srOut, Friendly(o));
+            _ = rc;
+            if (updateOutput) Show(srOut, Friendly(o));
             var flags = Flags(o);
             if (flags != null)
             {
@@ -438,22 +498,37 @@ internal static class PageMcu
                 ChipSet(sZip, "zip 已挂载", flags.GetValueOrDefault("md_zip"));
                 ChipSet(sSvc, "apviz 运行中", flags.GetValueOrDefault("svc"));
                 ChipSet(sXpin, "xpin 已关", flags.GetValueOrDefault("xpin_off"));
-                ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
+                // 缺键默认 true，与 macOS 的 `?? true` 一致
+                bool juncSupported = !flags.TryGetValue("junc_supported", out var js) || js;
+                sideBox.Enabled = juncSupported;
+                if (juncSupported)
+                {
+                    ChipSet(sJunc, "路口鸟瞰", flags.GetValueOrDefault("junc"));
+                    sideHint.Text = sideHintDefault;
+                }
+                else
+                {
+                    sJunc.Text = "○ 路口鸟瞰（本构建跳过）";
+                    sJunc.ForeColor = Ui.Sub;
+                    sJunc.BackColor = Color.FromArgb(44, 45, 49);
+                    sideHint.Text = "当前构建不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，不影响其余 SR 增强，门限选择不生效";
+                }
             }
             SetBusy(bsC, cSpin, false);
         }
 
-        bSrRefresh.Click += (s, e) => RefreshSr();
+        bSrRefresh.Click += async (s, e) => await RefreshSr(true);
         bSrApply.Click += async (s, e) =>
         {
             SetBusy(bsC, cSpin, true);
             Show(srOut, "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒");
             int side = sideBox.SelectedIndex;   // 0 关闭 / 1 → 2 / 2 → 3
             side = side == 0 ? 0 : side + 1;
-            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply --side " + side));
-            Show(srOut, Friendly(o));
-            SetBusy(bsC, cSpin, false);
-            RefreshSr();
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--apply --side " + side, 300000));
+            string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            Show(srOut, res);
+            await RefreshSr(false);
+            Show(srOut, res);
         };
         bSrRevert.Click += async (s, e) =>
         {
@@ -461,32 +536,74 @@ internal static class PageMcu
                     "回滚确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
             SetBusy(bsC, cSpin, true);
             Show(srOut, "正在回滚 SR 增强…");
-            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--revert"));
-            Show(srOut, Friendly(o));
-            SetBusy(bsC, cSpin, false);
-            RefreshSr();
+            var (rc, o) = await Task.Run(() => Backend.RunPython("sr_enhance.py", "--revert", 300000));
+            string res = rc != 0 && o.Length > 0 && !o.Contains("{") ? o : Friendly(o);
+            Show(srOut, res);
+            await RefreshSr(false);
+            Show(srOut, res);
+        };
+
+        bRestoreStat.Click += async (s, e) => await RunRestore("--status", "正在读取已安装记录…");
+        bRestore.Click += async (s, e) =>
+        {
+            await RunRestore("--restore", "正在按记录重放已装补丁（bind-mount / 库补丁 / SR / EAP）…", 300000);
+            await RunA("--status", "刷新状态…");
+            await RefreshCg(true);
+            await RefreshSr(true);
+            await RunEap("--status", "刷新状态…");
         };
 
         return root;
     }
 
-    /// 组清单（与 mac 的 car_patch.py --list 一致）
+    private static List<(string id, string title, string desc)> LoadGroups()
+    {
+        try
+        {
+            var (rc, o) = Backend.RunPython("car_patch.py", "--list", 10000);
+            if (rc == 0 && !string.IsNullOrWhiteSpace(o))
+            {
+                int i = o.IndexOf('{');
+                if (i >= 0)
+                {
+                    using var doc = JsonDocument.Parse(o.Substring(i));
+                    if (doc.RootElement.TryGetProperty("groups", out var gs)
+                        && gs.ValueKind == JsonValueKind.Array)
+                    {
+                        var list = new List<(string, string, string)>();
+                        foreach (var g in gs.EnumerateArray())
+                        {
+                            string id = g.TryGetProperty("id", out var v1) ? v1.GetString() ?? "" : "";
+                            string title = g.TryGetProperty("title", out var v2) ? v2.GetString() ?? "" : "";
+                            string desc = g.TryGetProperty("desc", out var v3) ? v3.GetString() ?? "" : "";
+                            if (id != "") list.Add((id, title, desc));
+                        }
+                        if (list.Count > 0) return list;
+                    }
+                }
+            }
+        }
+        catch { }
+        return new List<(string, string, string)>(GroupSeed());
+    }
+
+    /// 组清单回退（与 car_patch.py --list 一致）
     private static IEnumerable<(string id, string title, string desc)> GroupSeed()
     {
         yield return ("vent", "副驾出风关闭 / 车辆欢迎动画",
-            "把 VehicleUtils::supportsVentShutoff() / supportsVehicleIntro() 改成恒 true，中国区也能关副驾出风、上车播欢迎动画。");
+            "把 VehicleUtils::supportsVentShutoff() 改成恒 true，中国区也能关副驾出风；supportsVehicleIntro() 仅原版构建可用（fsd-cn 已无该符号，安全跳过，不影响出风关闭）。");
         yield return ("theater", "剧场 / 全档位视频 / 剧场全屏 / 个性喇叭",
-            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮、Boombox 个性喇叭的挡位/通话限制。");
+            "放开剧场可点与全档位视频播放、挡内剧场全屏按钮（符号定位，双构建通用）；Boombox 9 处双构建适配（fsd-cn 对应 ExternalSpeakerSettings / ExternalSoundDropdown 内站点，跳转距离按该构建布局修正）。");
         yield return ("drivemodes", "加速模式 / 牵引力控制 / TLSSC / 自动换挡 / AP 限速 / USS 十区",
-            "加速模式多一档、牵引力控制滑块恒显示、TLSSC 红绿灯（GUI+VAPI）、自动换挡、AP 速度限制、USS 十区显示。");
+            "牵引力滑块 / TLSSC（GUI+VAPI）/ 自动换挡（GUI+VAPI）/ AP 限速 / USS 十区（符号/双构建表适配）；加速模式 4 处双构建适配，TLSSC 国家批准在 fsd-cn 为显式国家比较（无 1 字节位图），改 isStopsApprovedCountryCode 恒 true 覆盖 CN；USS 十区改回 RUBBERBAND_status 在 fsd-cn 原厂已满足，安全跳过。");
         yield return ("otahide", "关闭 OTA / 屏蔽更新弹窗与图标",
-            "canUpdate 恒返回 0（挡住倒计时与 gostaged），并屏蔽更新弹窗与状态栏更新图标。");
+            "canUpdate 恒返回 0（挡住倒计时与 gostaged）；fsd-cn 4 处按 .dynsym 符号重定位，原版后 3 处为函数内站点（ScheduleStatusBarItem::updateAvailableChanged / SoftwareUpdateStatusItem::updateIcon / SoftwareUpdateManager::gearChanged）。");
         yield return ("summon", "智能召唤距离限值 1000m / 配置变化不自动重启",
-            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程。");
+            "readDasSmartSummonMessage 把 Travel/Proximity 限值固定 1000.0f；配置变化触发器恒真，改配置不再重启 QtCar 进程（双构建适配：fsd-cn 为 SSE 指令流，按原厂反汇编定位两处 float 写入与 Utils quit 调用站点）。");
         yield return ("fsd", "FSD 控制权 / FSD 全能力放开",
             "VehicleUtils / DasUtils 共 12 个 FSD 相关判定恒 true（GUI + VAPI 各 12 处，共 24 处）：FSD 控制权、批准区域、FSD 应用、允许 FSD 控制、允许自动启用 FSD、驻车启动 FSD、FSD 面板启动、驻车启动偏好、FSD 目的地行为、DAS 驻车启动、DAS 全自动驾驶、DAS 全自动驾驶启用。");
         yield return ("noelon", "禁用后台服务 / 封堵远程执行面",
-            "把 17 个后台 / 日志 / 直播服务的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
+            "把车机上实际存在的后台 / 日志 / 直播服务（原版 17 个，fsd-cn 16 个，缺 data-upload-manager）的 run 换成 sleep 桩，并改写 odin 三个网络脚本的参数名，让远程执行链失效。");
     }
 
     private static string StateText(string s) => s switch
@@ -631,8 +748,36 @@ internal static class PageMcu
                 foreach (var x in miss.EnumerateArray()) items.Add(x.GetString() ?? "");
                 if (items.Count > 0) sb.Append("\n⚠️ ").Append(string.Join("；", items));
             }
-            var s = sb.ToString();
-            return s == "" ? "（未返回内容）" : s;
+            if (r.TryGetProperty("groups", out var groups) && groups.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var gp in groups.EnumerateObject())
+                {
+                    if (gp.Value.ValueKind != JsonValueKind.Object
+                        || !gp.Value.TryGetProperty("skipped", out var sk)
+                        || sk.ValueKind != JsonValueKind.Array) continue;
+                    var subs = new List<string>();
+                    foreach (var x in sk.EnumerateArray())
+                    {
+                        string sub = x.TryGetProperty("sub", out var sv) ? sv.GetString() ?? "" : "";
+                        if (sub != "") subs.Add(sub);
+                    }
+                    if (subs.Count == 0) continue;
+                    var order = new List<string>();
+                    var counts = new Dictionary<string, int>();
+                    foreach (var s in subs)
+                    {
+                        if (!counts.ContainsKey(s)) { order.Add(s); counts[s] = 0; }
+                        counts[s]++;
+                    }
+                    var merged = new List<string>();
+                    foreach (var s in order) merged.Add(counts[s] > 1 ? s + " ×" + counts[s] : s);
+                    if (sb.Length > 0) sb.Append('\n');
+                    sb.Append("⚠️ ").Append(gp.Name).Append(" 安全跳过 ").Append(subs.Count).Append(" 项");
+                    sb.Append("：").Append(string.Join("；", merged));
+                }
+            }
+            var outText = sb.ToString();
+            return outText == "" ? "（未返回内容）" : outText;
         }
         catch { return raw.Length > 400 ? raw.Substring(raw.Length - 400) : raw; }
     }

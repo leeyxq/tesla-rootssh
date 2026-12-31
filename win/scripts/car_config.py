@@ -91,12 +91,14 @@ def parse_ldvs(text):
         line = line.strip()
         if not line:
             continue
+        # 新版车机的 ldvs 会先输出 Name,Value 表头；数据行以首个逗号
+        # 分隔键和值（值自身可能包含逗号、等号或空格），key 含空白/等号
+        # 视为噪声行跳过。旧版本仍可能只输出 key=value，保留兼容分支。
         if re.fullmatch(r"Name\s*,\s*Value", line, flags=re.IGNORECASE):
             continue
         if "," in line:
             k, _, v = line.partition(",")
             k, v = k.strip(), v.strip()
-            # key 里有空白/等号 说明这行是值里带逗号的噪声（如带时间戳的），跳过
             if k and not any(ch.isspace() for ch in k) and "=" not in k:
                 vals[k] = v
                 continue
@@ -159,10 +161,18 @@ def log_change(key, old, new, ok, note=""):
                     key, old, new, "ok" if ok else "fail", note])
 
 
+_BOOL_TRUE = frozenset(("true", "1", "on", "yes", "开"))
+_BOOL_FALSE = frozenset(("false", "0", "off", "no", "关"))
+
+
 def _bool_same(a, b):
-    def norm(x):
-        return str(x).strip().lower() in ("true", "1", "on", "yes", "开")
-    return norm(a) == norm(b)
+    sa = str(a).strip().lower()
+    sb = str(b).strip().lower()
+    a_bool = sa in _BOOL_TRUE or sa in _BOOL_FALSE
+    b_bool = sb in _BOOL_TRUE or sb in _BOOL_FALSE
+    if a_bool and b_bool:
+        return (sa in _BOOL_TRUE) == (sb in _BOOL_TRUE)
+    return str(a).strip() == str(b).strip()
 
 
 def write_item(key, value):

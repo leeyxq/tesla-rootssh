@@ -121,8 +121,17 @@ public static class ServiceMgr
             try
             {
                 using var p = Process.GetProcessById(pid);
-                if (p.ProcessName.StartsWith("python", StringComparison.OrdinalIgnoreCase))
-                    p.Kill(true);
+                if (!p.ProcessName.StartsWith("python", StringComparison.OrdinalIgnoreCase)) continue;
+                // 只杀自己内嵌的那份 python（Backend.PythonExe）：用户本机别的 Python 服务
+                // 恰好占着 :8000 时不能误杀。拿不到可执行路径（权限等）就跳过不杀。
+                string exe;
+                try { exe = p.MainModule?.FileName ?? ""; }
+                catch { continue; }
+                if (string.IsNullOrEmpty(exe)) continue;
+                string want = Path.GetFullPath(Backend.PythonExe);
+                if (!string.Equals(Path.GetFullPath(exe), want, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                p.Kill(true);
             }
             catch { }
         }

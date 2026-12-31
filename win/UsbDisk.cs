@@ -101,21 +101,21 @@ public static class UsbDisk
 
     // ── Win32 ──
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    internal static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool ReadFile(IntPtr h, byte[] buf, uint n, out uint read, IntPtr ov);
+    internal static extern bool ReadFile(IntPtr h, byte[] buf, uint n, out uint read, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool WriteFile(IntPtr h, byte[] buf, uint n, out uint written, IntPtr ov);
+    internal static extern bool WriteFile(IntPtr h, byte[] buf, uint n, out uint written, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetFilePointerEx(IntPtr h, long dist, out long newptr, uint method);
+    internal static extern bool SetFilePointerEx(IntPtr h, long dist, out long newptr, uint method);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inb, uint inl, out long outb, uint outl, out uint ret, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
     private static extern bool DeviceIoControlRaw(IntPtr h, uint code, IntPtr inb, uint inl, IntPtr outb, uint outl, out uint ret, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool FlushFileBuffers(IntPtr h);
+    internal static extern bool FlushFileBuffers(IntPtr h);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr h);
+    internal static extern bool CloseHandle(IntPtr h);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern IntPtr FindFirstVolumeW(StringBuilder name, uint len);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -125,10 +125,10 @@ public static class UsbDisk
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
     private static extern bool DeviceIoControlBytes(IntPtr h, uint code, IntPtr inb, uint inl, byte[] outb, uint outl, out uint ret, IntPtr ov);
 
-    private const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
-    private const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
-    private const uint OPEN_EXISTING = 3;
-    private const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
+    internal const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
+    internal const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2;
+    internal const uint OPEN_EXISTING = 3;
+    internal const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
     private const uint IOCTL_DISK_GET_LENGTH_INFO = 0x0007405C;
     private const uint IOCTL_DISK_GET_DRIVE_GEOMETRY_EX = 0x000700A0;
     private const uint FILE_BEGIN = 0;
@@ -137,9 +137,9 @@ public static class UsbDisk
     private const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
     private const uint IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000;
 
-    private static string Dev(int index) => @"\\.\PhysicalDrive" + index;
+    internal static string Dev(int index) => @"\\.\PhysicalDrive" + index;
 
-    private static long DiskLength(IntPtr h)
+    internal static long DiskLength(IntPtr h)
     {
         if (DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, IntPtr.Zero, 0, out long len, 8, out _, IntPtr.Zero))
             return len;
@@ -147,7 +147,7 @@ public static class UsbDisk
     }
 
     // 真实逻辑扇区大小（512 / 4096 …）。4Kn 盘上按 512 读写会直接 ERROR_INVALID_PARAMETER
-    private static long QueryBytesPerSector(IntPtr h)
+    internal static long QueryBytesPerSector(IntPtr h)
     {
         IntPtr buf = Marshal.AllocHGlobal(1024);
         try
@@ -167,7 +167,7 @@ public static class UsbDisk
     // 载荷落点：保持原有语义（总扇区(512) - 2 的那个 512 字节区间），再对齐到真实扇区边界
     private static long PayloadOffset(long len) => (len / 512 - 2) * 512;
 
-    private static string Win32Text(int e) => e switch
+    internal static string Win32Text(int e) => e switch
     {
         5 => "拒绝访问（写盘需管理员权限；若已是管理员，多为目标扇区在已挂载卷内、卷没卸载被拒）",
         19 => "U 盘写保护（物理锁开关打开，或卷被挂成只读）",
@@ -192,7 +192,7 @@ public static class UsbDisk
         public int Win32;
     }
 
-    private static bool ReadAt(IntPtr h, long off, long bs, byte[] buf, out int err)
+    internal static bool ReadAt(IntPtr h, long off, long bs, byte[] buf, out int err)
     {
         if (!SetFilePointerEx(h, off, out _, FILE_BEGIN)) { err = Marshal.GetLastWin32Error(); return false; }
         if (!ReadFile(h, buf, (uint)bs, out uint rd, IntPtr.Zero) || rd != bs)
@@ -204,7 +204,7 @@ public static class UsbDisk
         err = 0; return true;
     }
 
-    private static bool WriteAt(IntPtr h, long off, long bs, byte[] buf, out int err)
+    internal static bool WriteAt(IntPtr h, long off, long bs, byte[] buf, out int err)
     {
         if (!SetFilePointerEx(h, off, out _, FILE_BEGIN)) { err = Marshal.GetLastWin32Error(); return false; }
         if (!WriteFile(h, buf, (uint)bs, out uint wr, IntPtr.Zero) || wr != bs)
@@ -221,7 +221,7 @@ public static class UsbDisk
     // Windows 规定：对物理盘的裸写不能落到任何「已挂载卷」的扇区，否则 WriteFile 返回
     // ERROR_ACCESS_DENIED(5)，即使进程是管理员也一样。写前必须枚举该盘上的卷，逐个
     // FSCTL_LOCK_VOLUME → FSCTL_DISMOUNT_VOLUME，写完再解锁。这是 Win32DiskImager 同款做法。
-    private sealed class VolLock
+    internal sealed class VolLock
     {
         public readonly List<IntPtr> Handles = new();
         public readonly List<string> Names = new();
@@ -248,7 +248,7 @@ public static class UsbDisk
         return false;
     }
 
-    private static VolLock LockVolumesOnDisk(int diskIndex)
+    internal static VolLock LockVolumesOnDisk(int diskIndex)
     {
         var res = new VolLock();
         var sb = new StringBuilder(260);
@@ -293,7 +293,7 @@ public static class UsbDisk
         return res;
     }
 
-    private static void ReleaseVolumes(VolLock v)
+    internal static void ReleaseVolumes(VolLock v)
     {
         if (v == null) return;
         foreach (var h in v.Handles)
@@ -304,7 +304,7 @@ public static class UsbDisk
         v.Handles.Clear();
     }
 
-    private static string WriteFailText(int e) => e switch
+    internal static string WriteFailText(int e) => e switch
     {
         5 => "写扇区被拒（ERROR_ACCESS_DENIED）：目标扇区在已挂载卷内、卷未能卸载，或被其他程序占用。"
              + "请关闭资源管理器/杀毒软件对该盘的占用后重试（本程序已尝试自动锁定并卸载卷）。",

@@ -84,9 +84,16 @@ internal static class PageConfig
                 (mod.SelectedIndex <= 0 || r.module == (string)mod.SelectedItem!) &&
                 (q == "" || r.key.ToLower().Contains(q) || r.desc.Contains(q) || r.module.Contains(q)));
             grid.Rows.Clear();
-            foreach (var r in rows) grid.Rows.Add("是", r.key, r.current == null ? DBNull.Value : BoolText(r.current),
-                r.desc, r.module, BoolText(r.def));
-            countLbl.Text = $"显示 {grid.Rows.Count}/{catalog.Count}";
+            foreach (var r in rows)
+            {
+                // 车机没有这个键时当前值为空，按上游约定显示默认值并明确标注来源
+                int idx = grid.Rows.Add("是", r.key,
+                    r.current == null ? (r.LiveMissing ? BoolText(r.def) + " [默认]" : DBNull.Value) : BoolText(r.current),
+                    r.LiveMissing ? r.desc + "（本构建无此键，显示默认值）" : r.desc, r.module, BoolText(r.def));
+                grid.Rows[idx].Tag = r;
+            }
+            var missing = snapshot.LiveMissing;
+            countLbl.Text = $"显示 {grid.Rows.Count}/{catalog.Count}" + (missing > 0 ? $"  本构建无 {missing}" : "");
         }
         search.TextChanged += (s, e) => Refresh();
         kind.SelectedIndexChanged += (s, e) => Refresh();
@@ -123,6 +130,8 @@ internal static class PageConfig
             {
                 var r = grid.SelectedRows[0];
                 detail.Text = $"{r.Cells[1].Value}   [{r.Cells[4].Value}]   {r.Cells[3].Value}";
+                if (r.Tag is Row row && row.liveMissing)
+                    detail.Text += "\r\n⚠️ 本构建的 ldvs 没有此键：当前显示的是 catalog 默认值，并非车机实测值，写入可能无效。";
             }
         };
         void WriteSel(string value)
@@ -201,10 +210,15 @@ internal static class PageConfig
         {
             using (var w = new StreamWriter(sfd.FileName, false, new UTF8Encoding(true)))
             {
-                w.WriteLine(ConfigCsv.Line("可改", "原始键名", "当前值", "中文说明", "模块"));
+                w.WriteLine(ConfigCsv.Line("可改", "原始键名", "当前值", "中文说明", "模块", "车机是否有此键"));
                 foreach (DataGridViewRow row in grid.Rows)
+                {
+                    var r = row.Tag as ConfigRow;
+                    string present = r?.LiveMissing == true ? "含默认值（本构建无此键）"
+                        : (snapshot.State is "offline" or "failed" or "no_catalog" ? "-" : "是");
                     w.WriteLine(ConfigCsv.Line(Enumerable.Range(0, 5)
-                        .Select(i => row.Cells[i].Value?.ToString()).ToArray()));
+                        .Select(i => row.Cells[i].Value?.ToString()).Append(present).ToArray()));
+                }
             }
             Msg("已导出：" + sfd.FileName);
         }

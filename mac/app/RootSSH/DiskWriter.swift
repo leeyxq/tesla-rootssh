@@ -217,4 +217,91 @@ enum DiskWriter {
         msg = "已写入 LBA \(lba)"
         return done()
     }
+
+    // MARK: - 300.12 整盘 LVM 镜像（会清空 U 盘）
+
+    static let lvmImageSize = 128 * 1024 * 1024
+    static let lvmBlobBytes = 10752
+    static let lvmAgentLBA = 131072
+    static let lvmAgentBytes = 8192
+
+    /// 整盘写 128 MiB 的 LVM 镜像（B_66030 + LBA 131072 root 代理）。
+    /// 镜像文件由 lvm_usb.py --build 生成（含当前网卡 IP → REV_HOSTS），这里只负责以
+    /// App 自身身份 open()/write()（TCC 归属见文件头）。
+    static func runLVMJSON(dev: String, img: String) -> String {
+        var ok = false, msg = "", used = ""
+        func done() -> String {
+            return "{\"ok\": \(ok), \"msg\": \"\(esc(msg))\", \"path\": \"\(esc(used))\", "
+                 + "\"euid\": \(geteuid()), \"exe\": \"\(esc(Bundle.main.executablePath ?? ""))\"}"
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: img)) else {
+            msg = "读不到镜像文件 \(img)"; return done()
+        }
+        guard data.count == lvmImageSize else {
+            msg = "镜像大小 \(data.count) 字节，应为 \(lvmImageSize)（128 MiB）"; return done()
+        }
+        guard let g = geometry(dev) else {
+            msg = "读不到设备几何信息（\(dev)）"; return done()
+        }
+        guard g.total >= lvmImageSize else {
+            msg = "U 盘只有 \(g.total / 1024 / 1024) MiB（< 128 MiB），放不下 LVM 镜像"; return done()
+        }
+
+        // 先卸载卷：挂载状态下即使 root 也会被拒
+        _ = unmount(dev)
+        let op = openRW(dev)
+        guard let fd = op.fd else {
+            msg = "两条写盘路径都被拒绝：" + op.errs.joined(separator: "；")
+            if geteuid() == 0 {
+                msg += "｜已是 root 仍被拒，说明 TCC 未覆盖本进程，请在「完全磁盘访问」"
+                     + "勾选 RootSSH.app 后彻底退出重开"
+            }
+            return done()
+        }
+        let path = op.path
+        used = path
+
+        // 分块写 128 MiB（单次 pwrite 128 MiB 在部分 USB 桥上会短写）
+        let step = 4 * 1024 * 1024
+        var off = 0
+        while off < data.count {
+            let n = min(step, data.count - off)
+            let rc = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
+                pwrite(fd, raw.baseAddress! + off, n, off_t(off))
+            }
+            if rc != n {
+                let e = errno
+                msg = "写 \(path) 失败于偏移 \(off)：\(String(cString: strerror(e)))(\(e))，写入 \(rc)/\(n) 字节"
+                close(fd); return done()
+            }
+            off += n
+        }
+        fsync(fd); close(fd)
+
+        // 关句柄重新打开回读校验（只验车机真正读的两块：LBA 0..20 与 LBA 131072 起 8 KB）
+        let rfd = open(path, O_RDONLY)
+        if rfd < 0 { msg = "回读打开失败：\(String(cString: strerror(errno)))"; return done() }
+        defer { close(rfd) }
+        var blk = [UInt8](repeating: 0, count: lvmBlobBytes + lvmAgentBytes)
+        let n1 = pread(rfd, &blk, lvmBlobBytes, 0)
+        let n2 = pread(rfd, &blk[lvmBlobBytes], lvmAgentBytes, off_t(lvmAgentLBA * 512))
+        let exp = [UInt8](data)
+        if n1 != lvmBlobBytes || n2 != lvmAgentBytes {
+            msg = "回读失败（blob \(n1)/\(lvmBlobBytes)，agent \(n2)/\(lvmAgentBytes)）"; return done()
+        }
+        if let bad = (0..<lvmBlobBytes).first(where: { blk[$0] != exp[$0] }) {
+            msg = "回读校验失败：LBA 0 区第 \(bad) 字节不一致（读 0x\(String(format: "%02x", blk[bad]))"
+                + "，应 0x\(String(format: "%02x", exp[bad]))），换一个 U 盘重试"
+            return done()
+        }
+        let abase = lvmAgentLBA * 512
+        if let bad = (0..<lvmAgentBytes).first(where: { blk[lvmBlobBytes + $0] != exp[abase + $0] }) {
+            msg = "回读校验失败：LBA \(lvmAgentLBA) 代理第 \(bad) 字节不一致（读 0x\(String(format: "%02x", blk[lvmBlobBytes + bad]))"
+                + "，应 0x\(String(format: "%02x", exp[abase + bad]))），换一个 U 盘重试"
+            return done()
+        }
+        ok = true
+        msg = "已整盘写入 128 MiB LVM 镜像（LBA 0 blob + LBA \(lvmAgentLBA) 代理），会清空该 U 盘原有数据"
+        return done()
+    }
 }

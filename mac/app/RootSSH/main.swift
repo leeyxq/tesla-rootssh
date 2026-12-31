@@ -37,19 +37,29 @@ struct CfgItem: Decodable, Identifiable {
     let key: String; let kind: String; let module: String; let desc: String
     let def: String; let current: String; let initial: String?
     let changed: Bool; let editable: Bool
+    let liveMissing: Bool?; let source: String?
     var id: String { key }
+    var isLiveMissing: Bool { liveMissing == true }
     enum CodingKeys: String, CodingKey {
-        case key, kind, module, desc, current, initial, changed, editable
+        case key, kind, module, desc, current, initial, changed, editable, source
         case def = "default"
+        case liveMissing = "live_missing"
     }
 }
 
 struct CfgDump: Decodable {
     let tunnel: Bool; let offline: Bool
     let total: Int; let editable: Int; let changed: Int
+    let liveMissing: Int?
     let items: [CfgItem]
     let state: String; let received: Int; let missing: Int
     let checked_at: Date
+
+    enum CodingKeys: String, CodingKey {
+        case tunnel, offline, total, editable, changed, items
+        case state, received, missing, checked_at
+        case liveMissing = "live_missing"
+    }
 
     func status(at now: Date, lastSuccess: Date?) -> String {
         let label: String
@@ -62,7 +72,9 @@ struct CfgDump: Decodable {
         }
         let last = lastSuccess?.formatted(date: .omitted, time: .standard) ?? "暂无"
         let stale = received > 0 && now.timeIntervalSince(checked_at) >= 60
-        let message = "\(label)  ·  实读 \(received)/\(total)  ·  未读取 \(missing)  ·  最近成功 \(last)"
+        var message = "\(label)  ·  实读 \(received)/\(total)  ·  未读取 \(missing)"
+        if let liveMissing, liveMissing > 0 { message += "  ·  本构建无 \(liveMissing) 项（显示默认值）" }
+        message += "  ·  最近成功 \(last)"
         return stale ? message + "  ·  快照已过期，请重新读取" : message
     }
 }
@@ -91,6 +103,12 @@ final class Backend: ObservableObject {
     @Published var selectedDisk = ""
     @Published var usbMsg = ""
     @Published var busy = false
+
+    // 300.12 LVM 触发链（整盘 128 MiB，会清空 U 盘）
+    @Published var lvmMsg = ""
+    @Published var lvmBusy = false
+    /// 车机芯片：amd（Ryzen，默认）/ atom（Intel MCU2）——两者 LVM 元数据 pe 调参不同
+    @Published var lvmChip = "amd"
 
     // 配置页
     @Published var cfg: CfgDump?
@@ -191,6 +209,33 @@ final class Backend: ObservableObject {
         var out = msg.isEmpty ? "写盘失败（未返回原因）" : msg
         if let euid = j["euid"] as? Int { out += "\n（进程 euid=\(euid)）" }
         if !log.isEmpty { out += "\n诊断日志：\(log)" }
+        return out
+    }
+
+    /// lvm_usb.py --inspect 的 JSON → 一行可读的判读。
+    /// 最关键的是 ran：LBA 131329 首字节 'L' = 越界写命中过（加载器跑过）。
+    nonisolated static func lvmFriendly(_ o: String) -> String {
+        guard let s = o.range(of: "{"),
+              let d = String(o[s.lowerBound...]).data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+            return String(o.suffix(300))
+        }
+        let chip = (j["chip"] as? String) ?? ""
+        let hosts = (j["hosts"] as? String) ?? ""
+        var out = "设备 \((j["model"] as? String) ?? "?")  \(j["size_gb"] ?? "?") GB"
+        if j["is_lvm_boot"] as? Bool == true {
+            out += "\n✅ LVM 触发盘，芯片 \(chip.isEmpty ? "?" : chip)"
+        } else {
+            out += "\n❌ 不是 300.12 的 LVM 触发盘（blob 的 sha256 不匹配任何芯片）"
+        }
+        if j["has_agent"] as? Bool == true { out += "；131072 有 root 代理" }
+        if hosts.isEmpty { out += "；REV_HOSTS 为空" } else { out += "；REV_HOSTS=\(hosts)" }
+        if j["ran"] as? Bool == true {
+            out += "\n✅ 车机跑过这个盘（LBA 131329 = 0x4C）——越界写命中了 cmd->filter"
+        } else if let m = j["marker_byte"] as? Int {
+            out += String(format: "\n⚠️ 车机没跑过这个盘（LBA 131329 = 0x%02X，不是 0x4C）"
+                          + "——芯片/pe 不匹配，或 udev 没起 pvscan；看 esp32/README.md 的分段判读", m)
+        }
         return out
     }
 
@@ -310,6 +355,52 @@ extension Backend {
         let osa = "do shell script \(Backend.osaq(script)) with administrator privileges"
         let (_, o) = Backend.run("osascript -e \(Backend.q(osa))")
         usbMsg = "恢复原扇区：\n" + o
+    }
+
+    // MARK: 300.12（LVM 触发链，整盘 128 MiB，会清空 U 盘）
+    /// ① 用当前选中的网卡 IP 生成 128 MiB LVM 镜像（lvm_usb.py --build，含 REV_HOSTS）
+    /// ② 以 App 自身身份 osascript 提权整盘写入（TCC 归属同 createUSB）。
+    func createLVMUSB() async {
+        guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘（点“刷新 U 盘”）"; return }
+        let ip = selectedNic.isEmpty ? (nics.first?.ip ?? "") : selectedNic
+        guard !ip.isEmpty else { lvmMsg = "⚠️ 未探测到电脑 IP，请检查网络"; return }
+        lvmBusy = true
+        lvmMsg = "① 准备后台服务（HTTP 8000 / 反向 SSH 2222）…"
+        // 和 200.x 的「一键制作」一样先起服务：root 代理会来 HTTP 8000 拉 fixip.sh（EAP 开机自启用它），
+        // 隧道也要靠本机的 rev_ssh_server 2222 接车机反连。
+        await startServices(silent: true)
+        lvmMsg = "② 生成 128 MiB LVM 镜像（REV_HOSTS=\(ip)）…"
+        // 选中的网卡 IP 排最前（revwatch 先试它），其余 IP 依次兜底
+        var ipArgs = [ip]
+        for n in nics where !n.ip.isEmpty && !ipArgs.contains(n.ip) { ipArgs.append(n.ip) }
+        let (brc, bo) = await pyScript("lvm_usb.py", ["--build", "--ips", ipArgs.joined(separator: " "),
+                                                     "--chip", lvmChip])
+        guard brc == 0, let bd = bo.data(using: .utf8),
+              let bj = try? JSONSerialization.jsonObject(with: bd) as? [String: Any],
+              let img = bj["path"] as? String else {
+            lvmBusy = false
+            lvmMsg = "❌ 生成镜像失败：\n\(bo)"
+            return
+        }
+        lvmMsg = "③ 整盘写入 128 MiB 到 \(selectedDisk)（会清空该 U 盘），请输入系统密码…"
+        let exe = Bundle.main.executablePath ?? Paths.scriptsDir + "/../MacOS/RootSSH"
+        let inner = "\(Backend.q(exe)) --write-lvm \(Backend.q(selectedDisk)) \(Backend.q(img))"
+        let osa = "do shell script \(Backend.osaq(inner)) with administrator privileges"
+        let (rc, o) = Backend.run("osascript -e \(Backend.q(osa))")
+        lvmBusy = false
+        if o.contains("-128") { lvmMsg = "已取消写入。"; return }
+        if rc == 0 && o.contains("\"ok\": true") {
+            lvmMsg = "✅ 300.12 LVM 触发盘制作成功：整盘 128 MiB，会清空 U 盘原有数据。"
+                  + "\n插到车机 USB 口，等 5~10 秒再拔掉。"
+        } else {
+            lvmMsg = "❌ LVM 写盘失败：\n\(Backend.friendly(o))"
+        }
+    }
+
+    func inspectLVM() async {
+        guard !selectedDisk.isEmpty else { lvmMsg = "⚠️ 先选择 U 盘"; return }
+        let (_, o) = await pyScript("lvm_usb.py", ["--inspect", selectedDisk])
+        lvmMsg = "LVM 盘检查：\n" + Backend.lvmFriendly(o)
     }
 
     // MARK: Root SSH
@@ -492,6 +583,26 @@ extension Backend {
         if let missing = j["missing"] as? [String], !missing.isEmpty {
             out += "\n⚠️ " + missing.joined(separator: "；")
         }
+        if let groups = j["groups"] as? [String: Any] {
+            for gid in groups.keys.sorted() {
+                guard let g = groups[gid] as? [String: Any],
+                      let sk = g["skipped"] as? [[String: Any]], !sk.isEmpty else { continue }
+                var order: [String] = []
+                var counts: [String: Int] = [:]
+                for x in sk {
+                    let sub = (x["sub"] as? String) ?? ""
+                    if sub.isEmpty { continue }
+                    if counts[sub] == nil { order.append(sub); counts[sub] = 0 }
+                    counts[sub, default: 0] += 1
+                }
+                let subs = order.map { s -> String in
+                    let n = counts[s] ?? 1
+                    return n > 1 ? "\(s) ×\(n)" : s
+                }
+                let line = "⚠️ \(gid) 安全跳过 \(sk.count) 项" + (subs.isEmpty ? "" : "：" + subs.joined(separator: "；"))
+                out += (out.isEmpty ? "" : "\n") + line
+            }
+        }
         return out.isEmpty ? "（未返回内容）" : out
     }
 
@@ -512,16 +623,18 @@ extension Backend {
         defer { mcuBusy = false }
         let (rc, o) = await pyScript("mcu_mod.py", ["--apply"])
         _ = rc
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     /// 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + 摄像头 DataValue。
@@ -529,16 +642,18 @@ extension Backend {
         mcuBusy = true; mcuMsg = "正在开启实时画面（hermes-livestream 去厂测门控）…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--live"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuLiveRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚实时画面…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--live-revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     /// 摄像头能力全放开（三库按符号名打 10 个 VehicleUtils 能力函数）。
@@ -546,16 +661,18 @@ extension Backend {
         mcuBusy = true; mcuMsg = "正在按符号名放开三库能力函数并重启，约 30~60 秒…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--webcam-full"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuWebcamFullRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚摄像头全放开…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--webcam-full-revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     /// 开摄像头不闪灯：headlightTimerTick 入口短路（31 c0 c3），只关「开摄像头那一下」的闪灯。
@@ -563,16 +680,18 @@ extension Backend {
         mcuBusy = true; mcuMsg = "正在关掉开摄像头时的闪灯（短路 headlightTimerTick 入口）…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--noflash"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     func mcuNoflashRevert() async {
         mcuBusy = true; mcuMsg = "正在回滚不闪灯…"
         defer { mcuBusy = false }
         let (_, o) = await pyScript("mcu_mod.py", ["--noflash-revert"])
-        mcuMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await mcuRefresh()
+        mcuMsg = result
     }
 
     // MARK: EAP（eap_mod.py）
@@ -591,16 +710,18 @@ extension Backend {
         eapBusy = true; eapMsg = "正在启用 EAP（写 sdv + 起 keepalive + 挂开机自启）…"
         defer { eapBusy = false }
         let (_, o) = await pyScript("eap_mod.py", ["--apply"])
-        eapMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await eapRefresh()
+        eapMsg = result
     }
 
     func eapRevert() async {
         eapBusy = true; eapMsg = "正在停用 EAP keepalive 并还原…"
         defer { eapBusy = false }
         let (_, o) = await pyScript("eap_mod.py", ["--revert"])
-        eapMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await eapRefresh()
+        eapMsg = result
     }
 
     // MARK: 一键恢复（restore.py）
@@ -616,7 +737,9 @@ extension Backend {
         let (_, o) = await pyScript("restore.py", ["--restore"])
         restoreMsg = Backend.mcuFriendly(o)
         await mcuRefresh()
+        await cgRefresh()
         await srRefresh()
+        await eapRefresh()
     }
 
     /// 拉车机上的 QtCarServer 到本机并重新定位补丁偏移（换固件后用）。
@@ -677,16 +800,18 @@ extension Backend {
         cgBusy = true; cgMsg = "正在启用 \(id)（打补丁 + bind-mount + 重启服务）…"
         defer { cgBusy = false }
         let (_, o) = await pyScript("car_patch.py", ["--apply", "--id", id])
-        cgMsg = Backend.cgFriendly(o)
+        let result = Backend.cgFriendly(o)
         await cgRefresh()
+        cgMsg = result
     }
 
     func cgRevert(_ id: String) async {
         cgBusy = true; cgMsg = "正在回滚 \(id)…"
         defer { cgBusy = false }
         let (_, o) = await pyScript("car_patch.py", ["--revert", "--id", id])
-        cgMsg = Backend.cgFriendly(o)
+        let result = Backend.cgFriendly(o)
         await cgRefresh()
+        cgMsg = result
     }
 
     /// car_patch.py 的结果文本：msg + steps + checks + missing（与 mcuFriendly 同构）。
@@ -722,16 +847,18 @@ extension Backend {
         srMsg = "正在车机上原地构建（读 ELF 头 + zip 条目，回传约几十 KB）…通常 20~40 秒"
         defer { srBusy = false }
         let (_, o) = await pyScript("sr_enhance.py", ["--apply", "--side", String(srSide)])
-        srMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await srRefresh()
+        srMsg = result
     }
 
     func srRevert() async {
         srBusy = true; srMsg = "正在回滚 SR 增强…"
         defer { srBusy = false }
         let (_, o) = await pyScript("sr_enhance.py", ["--revert"])
-        srMsg = Backend.mcuFriendly(o)
+        let result = Backend.mcuFriendly(o)
         await srRefresh()
+        srMsg = result
     }
 }
 
@@ -871,6 +998,39 @@ struct HomeView: View {
                 } label: { Label("2. 专用 U 盘（只写末尾 N-2 扇区，不会清空现有文件）", systemImage: "sdcard") }
 
                 GroupBox {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("2026.26.300.12 车机走 LVM 触发链（B_66030 恶意 PV 元数据 → LBA0 加载器 → LBA 131072 root 代理），"
+                             + "与上面 200.x 的 REMOVE_CMD 末扇区链是两条独立的路。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text("整盘写入 128 MiB 镜像，会清空该 U 盘的原有文件（专用 U 盘，≥ 128 MiB）。"
+                             + "镜像里的 REV_HOSTS 用当前选中的网卡 IP（换 Wi-Fi 要重做）。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("车机芯片").font(.caption).foregroundStyle(.secondary)
+                            Picker("", selection: $backend.lvmChip) {
+                                Text("AMD（Ryzen）").tag("amd")
+                                Text("Atom（Intel MCU2）").tag("atom")
+                            }.labelsHidden().frame(width: 170)
+                            Text("选错芯片 = pvscan 读完元数据就退出（不执行加载器）")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 10) {
+                            Button {
+                                Task { await backend.createLVMUSB() }
+                            } label: { Label("制作 300.12 LVM 触发盘（整盘写）", systemImage: "externaldrive.badge.plus").frame(minWidth: 220) }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                            .disabled(backend.lvmBusy || backend.selectedDisk.isEmpty || backend.busy)
+                            Button("LVM 盘检查") { Task { await backend.inspectLVM() } }.controlSize(.large)
+                            if backend.lvmBusy { ProgressView().controlSize(.small) }
+                        }
+                        if !backend.lvmMsg.isEmpty {
+                            Text(backend.lvmMsg).font(.callout).foregroundStyle(.secondary)
+                                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }.padding(4)
+                } label: { Label("2b. 300.12 车机：LVM 触发盘（整盘 128 MiB，会清空 U 盘）", systemImage: "internaldrive") }
+
+                GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
                             Button {
@@ -904,7 +1064,8 @@ struct HomeView: View {
                     }.padding(4)
                 } label: { Label("3. 一键操作", systemImage: "gearshape.2") }
 
-                Text("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。")
+                Text("用法：插好专用 U 盘 → 点「一键制作」→ 把 U 盘插到车机等 3~5 秒再拔掉 → 通道连通后自动读取配置。电脑和车机必须在同一个可互通的 Wi-Fi；换 Wi-Fi 后要重新制作一次 U 盘。"
+                     + "300.12 车机：点 2b 区「制作 300.12 LVM 触发盘（整盘写）」（会清空 U 盘），插车机等 5~10 秒再拔。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(22)
@@ -979,7 +1140,8 @@ struct ConfigView: View {
                 }
                 Spacer()
                 if let c = backend.cfg {
-                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)")
+                    Text("显示 \(filtered.count)/\(c.total)   |   可改 \(c.editable)   |   已改 \(c.changed)"
+                         + ((c.liveMissing ?? 0) > 0 ? "   |   本构建无 \(c.liveMissing ?? 0)" : ""))
                         .font(.caption).bold()
                 }
                 if backend.cfgLoading { ProgressView().controlSize(.small) }
@@ -989,7 +1151,11 @@ struct ConfigView: View {
             Table(filtered, selection: $selectedKey) {
                 TableColumn("可改") { it in Text(it.editable ? "是" : "否").foregroundStyle(it.editable ? .primary : .secondary) }.width(44)
                 TableColumn("原始键名") { it in Text(it.key).font(.system(.caption, design: .monospaced)) }.width(min: 240, ideal: 300)
-                TableColumn("当前值") { it in Text(valText(it.current)).foregroundStyle(valColor(it.current)) }.width(80)
+                TableColumn("当前值") { it in
+                    Text(it.isLiveMissing ? "默认值" : valText(it.current))
+                        .foregroundStyle(it.isLiveMissing ? .secondary : valColor(it.current))
+                        .help(it.isLiveMissing ? "本构建 ldvs 无此键，当前显示的是 catalog 默认值" : "")
+                }.width(80)
                 TableColumn("默认值") { it in Text(valText(it.def)).foregroundStyle(.secondary) }.width(80)
                 TableColumn("中文说明") { it in Text(it.desc) }
                 TableColumn("模块") { it in Text(it.module).foregroundStyle(.secondary) }.width(90)
@@ -1004,9 +1170,14 @@ struct ConfigView: View {
                         Text("[\(it.kind) / \(it.module)] \(it.desc)")
                             .font(.callout).foregroundStyle(.secondary)
                         HStack(spacing: 20) {
-                            Text("车机当前值：\(valText(it.current))").font(.callout)
+                            Text(it.isLiveMissing ? "车机当前值：本构建无此键（默认 \(valText(it.current))）"
+                                                  : "车机当前值：\(valText(it.current))").font(.callout)
                             Text("初读值：\(it.initial.map(valText) ?? "尚未读取车机")").font(.callout).foregroundStyle(.secondary)
                             if it.changed { Text("已改动").font(.caption).foregroundStyle(.orange) }
+                        }
+                        if it.isLiveMissing {
+                            Text("⚠️ 本构建的 ldvs 里没有此键（如 fsd-cn 缺失键）：当前显示的是 catalog 默认值，并非车机实测值，写入可能无效。")
+                                .font(.caption).foregroundStyle(.orange)
                         }
                         HStack(spacing: 10) {
                             Button { Task { await backend.writeConfig(it.key, "true") } }
@@ -1293,7 +1464,8 @@ struct AIView: View {
                                         Text(it.desc).font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
-                                    Text(it.current.isEmpty ? "未读取" : it.current).font(.caption).foregroundStyle(.secondary)
+                                    Text(it.isLiveMissing ? "本构建无此键（默认值）" : (it.current.isEmpty ? "未读取" : it.current))
+                                        .font(.caption).foregroundStyle(.secondary)
                                 }.padding(4)
                             }
                         }
@@ -1518,9 +1690,9 @@ struct MCUView: View {
                 // ───────────────────────── B. 库补丁组
                 GroupBox {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("六组共用 /var/car-menu/libGUI.patch 等副本（偏移互不重叠），"
-                             + "所以各自启用 / 回滚互不影响；每次下发都是绝对目标字节，"
-                             + "下发前先核对原版字节，不符即中止。")
+                        Text("六组共用 /home/tesla/car-menu/libGUI.patch 等副本（偏移互不重叠，各自启用 / 回滚互不影响）；"
+                             + "每次下发都是绝对目标字节并先核对原版字节，不符即中止；"
+                             + "fsd-cn 下无法 100% 确认的条目会安全跳过并在结果中明确列出。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack {
@@ -1587,8 +1759,10 @@ struct MCUView: View {
                              + "改 shader 与三套配色（Type 4 横线修正）。上游只发脚本不发产物，"
                              + "所以在车机上原地构建（只回传几十 KB，不搬 155 MB 资源包）。"
                              + "构建全程 apviz 照常跑，仅最后换挂载那几秒是停的。"
-                             + "路口鸟瞰：另打 3 块代码（0x141b10 决策块 + 两处跳板），"
-                             + "左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）。")
+                             + "路口鸟瞰：原构建另打 3 块代码（0x141b10 决策块 + 两处跳板），"
+                             + "左右车道数之和 ≥ 门限且停止线距离 0~25 m 时切 SR 鸟瞰视角（pose 0x13）；"
+                             + "fsd-cn 构建没有对应站点，启用时自动安全跳过路口鸟瞰（junc_supported=false），"
+                             + "其余 SR 增强照常生效。")
                             .font(.caption).foregroundStyle(.secondary)
 
                         HStack(spacing: 8) {
@@ -1596,11 +1770,18 @@ struct MCUView: View {
                             chip(srFlags["md_zip"] as? Bool ?? false, "zip 已挂载")
                             chip(srFlags["svc"] as? Bool ?? false, "apviz 运行中")
                             chip(srFlags["xpin_off"] as? Bool ?? false, "xpin 已关")
-                            chip(srFlags["junc"] as? Bool ?? false, "路口鸟瞰")
+                            chip(srFlags["junc"] as? Bool ?? false,
+                                 (srFlags["junc_supported"] as? Bool ?? true) ? "路口鸟瞰" : "路口鸟瞰（本构建跳过）")
                             Spacer()
                             Button { Task { await backend.srRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
                             }.disabled(backend.srBusy || !backend.tunnelUp)
+                        }
+
+                        if !(srFlags["junc_supported"] as? Bool ?? true) {
+                            Text("当前构建不支持路口鸟瞰：启用 SR 增强时会自动安全跳过该部分，"
+                                 + "只应用 18 处补丁 / hook / 代码页与资源包；路口鸟瞰门限选择不会生效。")
+                                .font(.caption).foregroundStyle(.orange)
                         }
 
                         Picker("路口鸟瞰门限（左右车道数之和）", selection: $backend.srSide) {
@@ -1609,6 +1790,7 @@ struct MCUView: View {
                             Text("≥ 3 条").tag(3)
                         }
                         .pickerStyle(.segmented).frame(maxWidth: 420)
+                        .disabled(!(srFlags["junc_supported"] as? Bool ?? true))
                         .help("左右车道数之和达到该值、且停止线距离在 0~25 m 时，自动切 SR 鸟瞰视角")
 
                         HStack(spacing: 10) {
@@ -1657,6 +1839,16 @@ struct MCUView: View {
                             Button { Task { await backend.eapRefresh() } } label: {
                                 Label("读取现状", systemImage: "arrow.clockwise")
                             }.disabled(backend.eapBusy || !backend.tunnelUp)
+                        }
+                        if (eflags["eap_vapi_gaveup"] as? Bool ?? false) {
+                            HStack {
+                                Text("⚠ VAPI 被反复抹回，keepalive 已退避停写（防重启循环）")
+                                    .font(.caption).padding(.horizontal, 8).padding(.vertical, 4)
+                                    .background(Color.orange.opacity(0.16), in: Capsule())
+                                    .foregroundStyle(Color.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                            }
                         }
 
                         HStack(spacing: 10) {
@@ -1759,6 +1951,11 @@ struct RootSSHApp: App {
         if a.count >= 3, a[1] == "--write-tail" {
             let ips = a.count >= 4 ? a[3] : ""
             print(DiskWriter.runJSON(dev: a[2], cmd: RootSSHApp.triggerCmd(ips)))
+            exit(0)
+        }
+        // 300.12 LVM 触发盘：整盘写 128 MiB 镜像（由 lvm_usb.py --build 生成，含 REV_HOSTS）
+        if a.count >= 4, a[1] == "--write-lvm" {
+            print(DiskWriter.runLVMJSON(dev: a[2], img: a[3]))
             exit(0)
         }
         if a.count >= 2, a[1] == "--write-probe" {
