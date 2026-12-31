@@ -39,6 +39,9 @@ cp agent_server.py rev_ssh_server.py fixip.template.sh a.sh \
    sr_enhance.py lane_smooth_data.py eap_mod.py restore.py trs_state.py \
    lvm_usb.py "$SCRIPTS/"
 cp -R ssh "$SCRIPTS/"
+# 仓库里的私钥是 0644；OpenSSH 要求私钥不可被其他用户读取，否则拒绝加载
+# （"UNPROTECTED PRIVATE KEY FILE"），打包时统一收窄权限
+chmod 600 "$SCRIPTS"/ssh/id_tesla "$SCRIPTS"/ssh/id_rev "$SCRIPTS"/ssh/host_rev_key
 cp -R lvm "$SCRIPTS/"
 
 echo "[3/5] 安装运行依赖到 _vendor ..."
