@@ -350,10 +350,34 @@ def _remove_autostart_hook():
     return ok, (o or e).strip()
 
 
-def apply(do_autostart=True):
+def _foreign_unlock_present():
+    """VAPI_autopilot 已是 Enhanced/SelfDriving，但不是我们的 keepalive 在维持：
+    说明有别的机制（典型是 CAN 解锁设备改写 0x331 DAS_autopilotConfig）在提供该值。
+    两套机制会互相覆盖，且本功能的 revert 会把它写回 Basic。"""
+    ok, o, _ = ssh_ok("V=$(%s 2>/dev/null | grep -E '^VAPI_autopilot,' | head -1 | cut -d, -f2); "
+                      "P=$(cat %s 2>/dev/null); "
+                      "[ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null && KA=1 || KA=0; "
+                      "echo \"V=$V KA=$KA\"" % (LDVS, EAP_PID), timeout=30)
+    if not ok or not o:
+        return None
+    value = o.strip().splitlines()[-1]
+    v = value.split("V=", 1)[1].split()[0] if "V=" in value else ""
+    ours = "KA=1" in value
+    return v in ("Enhanced", "SelfDriving", "2", "3") and not ours
+
+
+def apply(do_autostart=True, force=False):
     if not tunnel_up():
         return {"ok": False, "msg": "SSH 隧道未连通"}
     steps = []
+
+    # 车机已经处于 Enhanced/SelfDriving 且不是本功能维持的：大概率装了 CAN 解锁设备，
+    # 两套机制冲突（本功能会改写 VAPI_autopilot，停用时还会写回 Basic 并重启 QtCar）。
+    if not force and _foreign_unlock_present():
+        return {"ok": False, "steps": steps,
+                "msg": "检测到 VAPI_autopilot 已为 Enhanced/SelfDriving，且不是本功能在维持。"
+                       "车辆可能已安装 CAN 解锁设备（如 P4-CAN），两套机制会互相覆盖，已拒绝启用。"
+                       "确要使用本功能请用 --force，并先停用 CAN 设备。"}
 
     ka = _keepalive_rendered()
     # 写目录 + keepalive 脚本（base64 避免引号/换行转义坑）；重启用时清掉上次的退避计数
@@ -488,12 +512,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--force", action="store_true",
+                    help="--apply 时忽略「已有外部解锁机制」的检测")
     ap.add_argument("--revert", action="store_true")
     a = ap.parse_args()
     if a.status:
         emit(status())
     elif a.apply:
-        emit(apply())
+        emit(apply(force=a.force))
     elif a.revert:
         emit(revert())
     else:

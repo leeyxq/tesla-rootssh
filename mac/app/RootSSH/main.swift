@@ -1568,6 +1568,9 @@ struct MCUView: View {
                      + "不改 /usr 原件，车机重启后失效需重跑。前置：① 页已完成 U 盘 Root，"
                      + "SSH 隧道（:2200）连通。")
                     .font(.subheadline).foregroundStyle(.secondary)
+                Text("注意：本页的应用 / 回滚会重启 QtCar 或 QtCarVehicle。若车辆通过 CAN 解锁设备"
+                     + "（如 P4-CAN）启用 EAP，车机重启进程时读不到补丁帧会锁存封禁，操作后请整车下电再上电一次。")
+                    .font(.caption).foregroundStyle(.orange)
 
                 // ───────────────────────── A. 哨兵回放
                 GroupBox {

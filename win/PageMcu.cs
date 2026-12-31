@@ -30,6 +30,10 @@ internal static class PageMcu
         sub.Location = new Point(20, y); Add(sub); y += 24;
         var sub2 = Ui.Sub1("前置：① 页已完成 U 盘 Root，SSH 隧道（:2200）连通。");
         sub2.Location = new Point(20, y); Add(sub2); y += 30;
+        var sub3 = Ui.Sub1("注意：本页的应用 / 回滚会重启 QtCar 或 QtCarVehicle。若车辆通过 CAN 解锁设备（如 P4-CAN）启用 EAP，"
+                         + "车机重启进程时读不到补丁帧会锁存封禁，操作后请整车下电再上电一次。");
+        sub3.ForeColor = Color.DarkOrange;
+        sub3.Location = new Point(20, y); Add(sub3); y += 30;
 
         // ═══════════════ A. 哨兵回放 ═══════════════
         var ga = MakeGroup("A. 行车记录仪远程回放（QtCarServer）", ref y); Add(ga);
